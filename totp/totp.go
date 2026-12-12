@@ -5,8 +5,12 @@
 // WithCurrentStepOnly limits it to the current period. If a fast device
 // already shows the next period, that step is eligible only when the server
 // reaches it. This profile requires HMAC-SHA-1 and is incompatible with Go's
-// FIPS 140-only mode. Applications own enrollment, recovery, throttling and
-// the decision to require this factor.
+// FIPS 140-only mode.
+//
+// For enrollment the package generates the secret, encodes it for an
+// authenticator app and confirms the first code. Applications own the
+// enrollment flow, storage, throttling and the decision to require this
+// factor. Recovery codes are in the recovery package.
 package totp
 
 import (
@@ -23,7 +27,8 @@ import (
 var (
 	// ErrInvalid indicates an invalid code, missing/changed enrollment, or used step.
 	ErrInvalid = errors.New("totp: invalid credentials")
-	// ErrRecord indicates an invalid enrollment supplied by the store.
+	// ErrRecord indicates an invalid enrollment supplied by the store, or a
+	// secret passed to Confirm that is shorter than 20 bytes.
 	ErrRecord = errors.New("totp: invalid enrollment")
 	errOption = errors.New("totp: invalid option")
 )
@@ -35,7 +40,8 @@ type config struct {
 // Option configures a Verifier.
 type Option func(*config)
 
-// WithCurrentStepOnly makes Verify accept only the server's current period.
+// WithCurrentStepOnly makes Verify and Confirm accept only the server's
+// current period.
 // A code is then valid for at most 30 seconds, and a code entered near the
 // end of its period fails once the next period begins. A device whose clock
 // is slow enough to still show the preceding period always fails.
@@ -44,7 +50,8 @@ func WithCurrentStepOnly() Option {
 }
 
 // Credential is a consistent snapshot of an active enrollment. Each activation
-// needs a fresh random secret of at least 20 bytes and a never-reused ID.
+// needs a fresh random secret of at least 20 bytes, such as one from
+// GenerateSecret, and a never-reused ID.
 // Secret contains decoded bytes and its backing array must remain immutable.
 // Verify returns ErrRecord for shorter secrets, including legacy 10-byte
 // enrollments.
@@ -62,6 +69,8 @@ type Store interface {
 	// step is newer than any step used for this enrollment. Persist the step
 	// before reporting success. A failed condition returns ErrInvalid. These
 	// checks must serialize with other consumes, rotations and revocations.
+	// When activating an enrollment, store the step returned by Confirm as its
+	// first used step.
 	Consume(ctx context.Context, subject, id string, step int64) error
 }
 
@@ -73,8 +82,8 @@ type Verifier struct {
 }
 
 // New creates a verifier. An optional concurrency-safe clock replaces time.Now.
-// Options are optional. Without options Verify accepts the current and the
-// preceding period. A nil option is an error.
+// Options are optional. Without options Verify and Confirm accept the current
+// and the preceding period. A nil option is an error.
 func New(store Store, now func() time.Time, opts ...Option) (*Verifier, error) {
 	if store == nil {
 		return nil, errors.New("totp: store is required")
@@ -106,37 +115,18 @@ func (v *Verifier) Verify(ctx context.Context, subject, code string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if subject == "" || len(code) != 6 {
+	if subject == "" || !wellFormed(code) {
 		return ErrInvalid
-	}
-	for i := range len(code) {
-		if code[i] < '0' || code[i] > '9' {
-			return ErrInvalid
-		}
 	}
 	cred, err := v.store.Load(ctx, subject)
 	if err != nil {
 		return fmt.Errorf("totp: load credential: %w", err)
 	}
-	if cred.ID == "" || len(cred.Secret) < 20 {
+	if cred.ID == "" || len(cred.Secret) < SecretSize {
 		return ErrRecord
 	}
-	seconds := v.now().Unix()
-	if seconds < 0 {
-		return ErrInvalid
-	}
-	current := seconds / 30
-	first := current - 1
-	if v.currentOnly {
-		first = current
-	}
-	matched := int64(-1)
-	for step := first; step <= current; step++ {
-		if step >= 0 && subtle.ConstantTimeCompare([]byte(code), digits(cred.Secret, step)) == 1 {
-			matched = step
-		}
-	}
-	if matched < 0 {
+	matched, ok := v.match(cred.Secret, code)
+	if !ok {
 		return ErrInvalid
 	}
 	if err := ctx.Err(); err != nil {
@@ -146,6 +136,65 @@ func (v *Verifier) Verify(ctx context.Context, subject, code string) error {
 		return fmt.Errorf("totp: consume step: %w", err)
 	}
 	return nil
+}
+
+// Confirm checks code against a secret that is not enrolled yet, at the
+// verifier's clock and with its acceptance window, without using the store.
+// Call it when the user proves that their authenticator app holds the new
+// secret, before activating the enrollment. On success it returns the
+// matched time step: store it as the enrollment's last used step, so that
+// the same code cannot be consumed again by Verify. On error step has no
+// meaning. A secret shorter than 20 bytes is ErrRecord. Callers must limit
+// attempts.
+func (v *Verifier) Confirm(secret []byte, code string) (step int64, err error) {
+	if v == nil || v.store == nil {
+		return 0, errors.New("totp: uninitialized verifier")
+	}
+	if !wellFormed(code) {
+		return 0, ErrInvalid
+	}
+	if len(secret) < SecretSize {
+		return 0, ErrRecord
+	}
+	matched, ok := v.match(secret, code)
+	if !ok {
+		return 0, ErrInvalid
+	}
+	return matched, nil
+}
+
+// wellFormed reports whether code is exactly six ASCII digits.
+func wellFormed(code string) bool {
+	if len(code) != 6 {
+		return false
+	}
+	for i := range len(code) {
+		if code[i] < '0' || code[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// match reads the clock once and returns the newest accepted step whose code
+// equals code. It reports false for a clock before the epoch or no match.
+func (v *Verifier) match(secret []byte, code string) (int64, bool) {
+	seconds := v.now().Unix()
+	if seconds < 0 {
+		return 0, false
+	}
+	current := seconds / 30
+	first := current - 1
+	if v.currentOnly {
+		first = current
+	}
+	matched := int64(-1)
+	for step := first; step <= current; step++ {
+		if step >= 0 && subtle.ConstantTimeCompare([]byte(code), digits(secret, step)) == 1 {
+			matched = step
+		}
+	}
+	return matched, matched >= 0
 }
 
 // digits applies the HOTP dynamic truncation from RFC 4226 to a time step.

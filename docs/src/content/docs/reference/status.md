@@ -27,7 +27,8 @@ Run them with `go test -race ./...`.
 | Package | Covered by tests |
 | --- | --- |
 | `password`, `session` | Unit tests, and the HTTPS sample driven through its handler with TLS, a cookie jar and a controlled clock |
-| `totp` | The RFC 6238 test vectors, the acceptance window, replay and the HTTPS sample |
+| `totp` | The RFC 6238 test vectors, the acceptance window, replay, secret generation, the `otpauth://` URI, enrollment confirmation and the HTTPS sample |
+| `recovery` | Code generation, normalization of typed codes, the fixed digests, single use and store errors |
 | `webauthn` | Registration, verification and passkey sign-in with a software authenticator, and the HTTPS sample's handler |
 | `oidc` | The whole flow against a local signed test issuer, including each accepted signature algorithm |
 | `mcpoauth` | Authorization, code exchange, refresh, reuse detection and revocation, client ID metadata documents against a local TLS server, dynamic client registration, both store contracts and the HTTPS sample |
@@ -36,7 +37,7 @@ Run them with `go test -race ./...`.
 
 - **Real MCP clients.** Some behaviors of the `mcpoauth` package have not been checked against real clients. They are listed in [MCP OAuth store and operations](/authlume/reference/mcp-store/#not-yet-verified-against-real-mcp-clients).
 - **Persistent stores.** The module ships in-memory stores only. An application's own store has to meet the contract that each guide describes.
-- **The application's duties.** Rate limits, enrollment, recovery, consent screens and audit records are outside the module and outside its tests.
+- **The application's duties.** Rate limits, the enrollment flow, the recovery procedure, consent screens and audit records are outside the module and outside its tests.
 
 ## Not included
 

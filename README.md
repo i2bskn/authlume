@@ -11,6 +11,7 @@ The packages are independently importable, work with the standard `net/http` pac
 | [`password`](https://pkg.go.dev/github.com/i2bskn/authlume/password) | Password verification with Argon2id or PBKDF2, and the policy decision after it | `golang.org/x/crypto` |
 | [`session`](https://pkg.go.dev/github.com/i2bskn/authlume/session) | Server-backed web sessions with idle and absolute lifetimes | Standard library only |
 | [`totp`](https://pkg.go.dev/github.com/i2bskn/authlume/totp) | RFC 6238 codes as a second factor | Standard library only |
+| [`recovery`](https://pkg.go.dev/github.com/i2bskn/authlume/recovery) | Single-use recovery codes for a user without their second factor | Standard library only |
 | [`webauthn`](https://pkg.go.dev/github.com/i2bskn/authlume/webauthn) | Security keys and passkeys as a second factor, and optional passkey sign-in | go-webauthn |
 | [`oidc`](https://pkg.go.dev/github.com/i2bskn/authlume/oidc) | Sign-in with an OpenID Connect issuer | go-oidc and oauth2 |
 | [`mcpoauth`](https://pkg.go.dev/github.com/i2bskn/authlume/mcpoauth) | An OAuth 2.1 authorization server and bearer token verifier for one MCP server | Standard library only |
@@ -62,7 +63,7 @@ Runnable HTTPS examples for every package are in [`examples/`](examples/).
 The documentation is at <https://docs.i2bskn.com/authlume/>.
 
 - [Quickstart](https://docs.i2bskn.com/authlume/getting-started/quickstart/): from a password to a session, and the HTTPS sample
-- Guides: [Passwords](https://docs.i2bskn.com/authlume/guides/password/), [Sessions](https://docs.i2bskn.com/authlume/guides/sessions/), [TOTP](https://docs.i2bskn.com/authlume/guides/totp/), [WebAuthn and passkeys](https://docs.i2bskn.com/authlume/guides/webauthn/), [OpenID Connect](https://docs.i2bskn.com/authlume/guides/oidc/), [MCP OAuth](https://docs.i2bskn.com/authlume/guides/mcp-oauth/)
+- Guides: [Passwords](https://docs.i2bskn.com/authlume/guides/password/), [Sessions](https://docs.i2bskn.com/authlume/guides/sessions/), [TOTP](https://docs.i2bskn.com/authlume/guides/totp/), [Recovery codes](https://docs.i2bskn.com/authlume/guides/recovery/), [WebAuthn and passkeys](https://docs.i2bskn.com/authlume/guides/webauthn/), [OpenID Connect](https://docs.i2bskn.com/authlume/guides/oidc/), [MCP OAuth](https://docs.i2bskn.com/authlume/guides/mcp-oauth/)
 - Reference: [Design notes](https://docs.i2bskn.com/authlume/reference/design/), [MCP OAuth store and operations](https://docs.i2bskn.com/authlume/reference/mcp-store/), [Project status](https://docs.i2bskn.com/authlume/reference/status/)
 - API reference: [pkg.go.dev](https://pkg.go.dev/github.com/i2bskn/authlume)
 

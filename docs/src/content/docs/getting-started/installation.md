@@ -18,6 +18,7 @@ There is no tagged release yet, so `go get` records a commit. Until v1.0.0 the A
 | [`password`](https://pkg.go.dev/github.com/i2bskn/authlume/password) | Password verification and the policy decision after it | `golang.org/x/crypto` for Argon2id |
 | [`session`](https://pkg.go.dev/github.com/i2bskn/authlume/session) | Server-backed web sessions | Standard library only |
 | [`totp`](https://pkg.go.dev/github.com/i2bskn/authlume/totp) | RFC 6238 codes as a second factor | Standard library only |
+| [`recovery`](https://pkg.go.dev/github.com/i2bskn/authlume/recovery) | Single-use recovery codes for a user without their second factor | Standard library only |
 | [`webauthn`](https://pkg.go.dev/github.com/i2bskn/authlume/webauthn) | WebAuthn as a second factor, and optional passkey sign-in | go-webauthn |
 | [`oidc`](https://pkg.go.dev/github.com/i2bskn/authlume/oidc) | Sign-in with an OpenID Connect issuer | go-oidc and oauth2 |
 | [`mcpoauth`](https://pkg.go.dev/github.com/i2bskn/authlume/mcpoauth) | An OAuth 2.1 authorization server and bearer token verifier for one MCP server | Standard library only |

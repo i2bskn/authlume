@@ -1,13 +1,58 @@
 ---
 title: TOTP
-description: Verify an enrolled authenticator code as a second factor after primary authentication.
+description: Enroll an authenticator app and verify its code as a second factor after primary authentication.
 ---
 
 The `totp` package verifies an RFC 6238 code for a subject that the application has already identified with a primary method. A code is consumed when it is accepted, so it works once.
 
 The profile is fixed: six digits, HMAC-SHA-1, a 30-second period and the Unix epoch as T0. These are the settings every authenticator app supports. Because it needs HMAC-SHA-1, the package does not work in Go's FIPS 140-only mode.
 
-Enrollment, recovery, rate limits and the decision to require this factor belong to the application.
+For enrollment the package generates the secret, builds the `otpauth://` URI and confirms the first code. The enrollment flow, storage, rate limits and the decision to require this factor belong to the application. Recovery codes are in the [`recovery` package](/authlume/guides/recovery/).
+
+## Enroll an authenticator
+
+Require recent authentication before starting an enrollment or a replacement. Who may start one is the application's decision.
+
+Generate a secret and store it as a pending enrollment with an expiry and an ID that is never reused.
+
+```go
+secret, err := totp.GenerateSecret()
+if err != nil {
+	return err
+}
+```
+
+Show the secret to the user as a QR code of the URI, and as text for manual entry.
+
+```go
+uri, err := totp.URI("Example", "alice@example.com", secret)
+if err != nil {
+	return err // invalid issuer, account or secret
+}
+manual := totp.EncodeSecret(secret)
+```
+
+The issuer names the application and the account names the user in it. Both are shown in the authenticator app, and neither may contain a colon. Keep them short: a long issuer and account can make the URI larger than a QR code holds. Draw the QR code with a library of the application's choice. The URI and the text contain the secret, so keep them out of logs and out of the browser's history.
+
+When the user enters the code that their app shows, check it against the pending secret.
+
+```go
+step, err := verifier.Confirm(secret, code)
+switch {
+case err == nil:
+	// Activate the enrollment with step as its last used step.
+case errors.Is(err, totp.ErrInvalid):
+	// Wrong code. The enrollment stays pending.
+default:
+	// totp.ErrRecord: the secret is shorter than 20 bytes.
+}
+```
+
+`Confirm` uses the verifier's clock and time steps but not its store. On success, activate the enrollment and store the returned step as its last used step. The code that confirmed the enrollment then cannot sign in, and the first login needs the next code. If the subject already has an active enrollment, replace it in the same transaction.
+
+Limit attempts on `Confirm` as on `Verify`, and discard a pending enrollment when it expires.
+
+After activation, issue [recovery codes](/authlume/guides/recovery/) so that the user can sign in without the authenticator.
 
 ## Verify a code
 
@@ -64,7 +109,7 @@ SET last_step = $3
 WHERE subject = $1 AND id = $2 AND (last_step IS NULL OR last_step < $3)
 ```
 
-- Give each new enrollment a fresh random secret of at least 20 bytes and an ID that is never reused.
+- Give each new enrollment a fresh random secret of at least 20 bytes, such as one from `totp.GenerateSecret`, and an ID that is never reused.
 - Protect the secrets at rest and return a stable snapshot from `Load`.
 - Share the store between instances. Replay protection is only as wide as the store.
 - Return a backend failure as an error distinct from `totp.ErrInvalid`.

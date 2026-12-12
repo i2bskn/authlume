@@ -18,7 +18,7 @@ Authlume has no tagged release yet. Fixes are made on the `main` branch only, so
 
 ## Scope
 
-In scope are the packages of this module: `password`, `session`, `totp`, `webauthn`, `oidc` and `mcpoauth`.
+In scope are the packages of this module: `password`, `session`, `totp`, `recovery`, `webauthn`, `oidc` and `mcpoauth`.
 
 The programs under `examples/` are demonstrations. They keep their state in memory and use deliberately simple limits. A weakness that exists only because an example is used as a production service is not a vulnerability of the module, but a report that an example teaches an unsafe pattern is welcome as a regular issue.
 

@@ -17,7 +17,7 @@ type fixtureStore struct {
 	credential          totp.Credential
 	loadErr, consumeErr error
 	step                int64
-	consumes            int
+	loads, consumes     int
 }
 
 func fixture() *fixtureStore {
@@ -26,6 +26,7 @@ func fixture() *fixtureStore {
 }
 
 func (s *fixtureStore) Load(_ context.Context, who string) (totp.Credential, error) {
+	s.loads++
 	if who != subject {
 		return totp.Credential{}, totp.ErrInvalid
 	}

@@ -77,6 +77,7 @@ export default defineConfig({
             "guides/password",
             "guides/sessions",
             "guides/totp",
+            "guides/recovery",
             "guides/webauthn",
             "guides/oidc",
             "guides/mcp-oauth",

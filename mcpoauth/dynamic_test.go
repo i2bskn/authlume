@@ -74,6 +74,10 @@ func TestNewDynamicClients(t *testing.T) {
 		{"plain HTTP registration endpoint", func(c *Config) {
 			c.Registration = &RegistrationConfig{Endpoint: "http://auth.example/register", Store: NewMemoryClientStore()}
 		}, "mcpoauth: invalid endpoint"},
+		{"registration endpoint with a query and AllowHTTP", func(c *Config) {
+			c.AllowHTTP = true
+			c.Registration = &RegistrationConfig{Endpoint: "http://auth.example/register?x=1", Store: NewMemoryClientStore()}
+		}, "mcpoauth: invalid endpoint"},
 		{"registration endpoint with a query", func(c *Config) {
 			c.Registration = &RegistrationConfig{Endpoint: testRegisterEndpoint + "?x=1", Store: NewMemoryClientStore()}
 		}, "mcpoauth: invalid endpoint"},
@@ -105,6 +109,10 @@ func TestNewDynamicClients(t *testing.T) {
 		},
 		"never expiring registrations": func(c *Config) {
 			c.Registration = &RegistrationConfig{Endpoint: testRegisterEndpoint, Store: NewMemoryClientStore(), UnusedTTL: -1}
+		},
+		"plain HTTP registration endpoint with AllowHTTP": func(c *Config) {
+			c.AllowHTTP = true
+			c.Registration = &RegistrationConfig{Endpoint: "http://auth.example/register", Store: NewMemoryClientStore()}
 		},
 		"shortest unused lifetime": func(c *Config) {
 			c.Registration = &RegistrationConfig{Endpoint: testRegisterEndpoint, Store: NewMemoryClientStore(), UnusedTTL: 10 * time.Minute}

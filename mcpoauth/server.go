@@ -56,6 +56,9 @@
 //   - A metadata document is fetched without a proxy, only from public
 //     addresses, and a NAT64 address is judged by the IPv4 address it
 //     embeds.
+//   - Config.AllowHTTP accepts the http scheme for the issuer and resource
+//     identifiers, which RFC 8414 and RFC 9728 define as https URLs. It is
+//     off by default, and a client may refuse an http issuer.
 package mcpoauth
 
 import (
@@ -109,9 +112,11 @@ var (
 //
 // Issuer and Resource are HTTPS URLs with a lowercase host and no query,
 // fragment, user information, trailing slash or percent-encoding. Both enter
-// the key derivation of every code and token: changing either spelling
-// invalidates all outstanding codes and tokens. The three endpoints are
-// required HTTPS URLs without a query or fragment.
+// the key derivation of every code and token: changing either spelling,
+// including the scheme, invalidates all outstanding codes and tokens. The
+// three endpoints are required HTTPS URLs without a query or fragment. With
+// AllowHTTP, each of the five URLs, and RegistrationConfig.Endpoint, may use
+// the http scheme instead.
 //
 // A zero AccessTTL or RefreshIdle selects its default. RefreshIdle counts from
 // the last refresh, or from issuance. A zero ConnectionAbsolute sets no
@@ -124,6 +129,13 @@ type Config struct {
 	AuthorizationEndpoint string
 	TokenEndpoint         string
 	RevocationEndpoint    string
+
+	// AllowHTTP also accepts the http scheme for Issuer, Resource, the three
+	// endpoints and RegistrationConfig.Endpoint, for a server that is reached without TLS: on a loopback
+	// address or inside a private network whose transport is already protected.
+	// Each URL keeps its own scheme, and every other rule for them is unchanged.
+	// The zero value accepts https only, so a mistyped scheme fails in New.
+	AllowHTTP bool
 
 	// Scopes is every scope the application defines. DefaultScopes is the
 	// nonempty subset granted when an authorization request omits scope.
@@ -174,6 +186,7 @@ type Server struct {
 	dynamicScopes   []string
 
 	issuer, resource           string
+	resourceScheme             string
 	resourceHost, resourcePath string
 
 	scopes   []string
@@ -188,10 +201,15 @@ type Server struct {
 	resourceMetadataURL                string
 }
 
+// scheme reports whether s is https, or http when allowHTTP is set.
+func scheme(s string, allowHTTP bool) bool {
+	return s == "https" || (allowHTTP && s == "http")
+}
+
 // identifier parses an issuer or resource identifier in its canonical form.
-func identifier(raw string) (*url.URL, bool) {
+func identifier(raw string, allowHTTP bool) (*url.URL, bool) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.Host != strings.ToLower(u.Host) ||
+	if err != nil || !scheme(u.Scheme, allowHTTP) || u.Hostname() == "" || u.Host != strings.ToLower(u.Host) ||
 		u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.ContainsAny(raw, "#\"\\") {
 		return nil, false
 	}
@@ -201,9 +219,9 @@ func identifier(raw string) (*url.URL, bool) {
 	return u, true
 }
 
-func endpoint(raw string) bool {
+func endpoint(raw string, allowHTTP bool) bool {
 	u, err := url.Parse(raw)
-	return err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil &&
+	return err == nil && scheme(u.Scheme, allowHTTP) && u.Hostname() != "" && u.User == nil &&
 		u.RawQuery == "" && !u.ForceQuery && !strings.Contains(raw, "#")
 }
 
@@ -229,12 +247,13 @@ func New(cfg Config, clients ClientLookup, store Store) (*Server, error) {
 	if clients == nil {
 		clients = func(context.Context, string) (Client, error) { return Client{}, ErrNotFound }
 	}
-	issuer, validIssuer := identifier(cfg.Issuer)
-	resource, validResource := identifier(cfg.Resource)
+	issuer, validIssuer := identifier(cfg.Issuer, cfg.AllowHTTP)
+	resource, validResource := identifier(cfg.Resource, cfg.AllowHTTP)
 	if !validIssuer || !validResource {
 		return nil, errors.New("mcpoauth: invalid issuer or resource")
 	}
-	if !endpoint(cfg.AuthorizationEndpoint) || !endpoint(cfg.TokenEndpoint) || !endpoint(cfg.RevocationEndpoint) {
+	if !endpoint(cfg.AuthorizationEndpoint, cfg.AllowHTTP) || !endpoint(cfg.TokenEndpoint, cfg.AllowHTTP) ||
+		!endpoint(cfg.RevocationEndpoint, cfg.AllowHTTP) {
 		return nil, errors.New("mcpoauth: invalid endpoint")
 	}
 	errScopes := errors.New("mcpoauth: invalid scopes")
@@ -280,7 +299,8 @@ func New(cfg Config, clients ClientLookup, store Store) (*Server, error) {
 	s := &Server{
 		clients: clients, store: store,
 		issuer: cfg.Issuer, resource: cfg.Resource,
-		resourceHost: resource.Host, resourcePath: resource.Path,
+		resourceScheme: resource.Scheme,
+		resourceHost:   resource.Host, resourcePath: resource.Path,
 		scopes: slices.Clone(cfg.Scopes), defaults: slices.Clone(cfg.DefaultScopes), known: known,
 		accessTTL: cfg.AccessTTL, refreshIdle: cfg.RefreshIdle, absolute: cfg.ConnectionAbsolute,
 		now:             cfg.Now,
@@ -288,7 +308,7 @@ func New(cfg Config, clients ClientLookup, store Store) (*Server, error) {
 		metadataPath:         "/.well-known/oauth-authorization-server" + issuer.Path,
 		resourceMetadataPath: "/.well-known/oauth-protected-resource" + resource.Path,
 	}
-	s.resourceMetadataURL = "https://" + resource.Host + s.resourceMetadataPath
+	s.resourceMetadataURL = resource.Scheme + "://" + resource.Host + s.resourceMetadataPath
 
 	var err error
 	methods := []string{"none", "client_secret_basic", "client_secret_post"}
@@ -306,7 +326,7 @@ func New(cfg Config, clients ClientLookup, store Store) (*Server, error) {
 		"authorization_response_iss_parameter_supported": true,
 	}
 	if cfg.Registration != nil {
-		if s.registration, err = newRegistration(*cfg.Registration); err != nil {
+		if s.registration, err = newRegistration(*cfg.Registration, cfg.AllowHTTP); err != nil {
 			return nil, err
 		}
 		metadata["registration_endpoint"] = cfg.Registration.Endpoint
@@ -412,7 +432,7 @@ func (s *Server) granted(scopes []string) []string {
 // resource, ignoring the case of the scheme and host and one trailing slash.
 func (s *Server) matchResource(raw string) bool {
 	u, err := url.Parse(raw)
-	return err == nil && u.Scheme == "https" && strings.ToLower(u.Host) == s.resourceHost &&
+	return err == nil && u.Scheme == s.resourceScheme && strings.ToLower(u.Host) == s.resourceHost &&
 		strings.TrimSuffix(u.EscapedPath(), "/") == s.resourcePath && u.User == nil &&
 		u.RawQuery == "" && !u.ForceQuery && !strings.Contains(raw, "#")
 }

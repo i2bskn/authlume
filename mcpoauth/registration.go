@@ -20,7 +20,8 @@ import (
 type RegistrationConfig struct {
 	// Endpoint is the HTTPS URL, without a query or fragment, where the
 	// application mounts Server.Register. It is published as
-	// registration_endpoint.
+	// registration_endpoint. With Config.AllowHTTP it may use the http
+	// scheme.
 	Endpoint string
 	// Store keeps the registrations.
 	Store ClientStore
@@ -97,8 +98,8 @@ type registration struct {
 	unusedTTL time.Duration // negative keeps registrations
 }
 
-func newRegistration(cfg RegistrationConfig) (*registration, error) {
-	if !endpoint(cfg.Endpoint) {
+func newRegistration(cfg RegistrationConfig, allowHTTP bool) (*registration, error) {
+	if !endpoint(cfg.Endpoint, allowHTTP) {
 		return nil, errors.New("mcpoauth: invalid endpoint")
 	}
 	if cfg.Store == nil {

@@ -352,3 +352,95 @@ func TestResetInvalidCookie(t *testing.T) {
 		t.Fatal("reset changed stored session")
 	}
 }
+
+func TestAllowHTTPCookie(t *testing.T) {
+	m := manager(t, NewMemoryStore(), Config{AllowHTTP: true})
+	w := httptest.NewRecorder()
+	if err := m.Issue(w, request(), "user"); err != nil {
+		t.Fatal(err)
+	}
+	if header := w.Header().Get("Set-Cookie"); strings.Contains(header, "Secure") || strings.Contains(header, "Domain") {
+		t.Fatalf("Set-Cookie %q", header)
+	}
+	c := w.Result().Cookies()[0]
+	if HTTPCookieName != "authlume" {
+		t.Fatalf("default name %q", HTTPCookieName)
+	}
+	if c.Name != HTTPCookieName || c.Secure || !c.HttpOnly || c.SameSite != http.SameSiteLaxMode || c.Path != "/" || c.Domain != "" {
+		t.Fatalf("unexpected cookie attributes: %+v", c)
+	}
+	state, err := m.Read(request(c))
+	if err != nil || state.Subject != "user" {
+		t.Fatalf("round trip: state %+v, err %v", state, err)
+	}
+	if _, err := m.Touch(request(c)); err != nil {
+		t.Fatal(err)
+	}
+	// The cookie of the default configuration is another cookie.
+	if _, err := m.Read(request(&http.Cookie{Name: CookieName, Value: c.Value})); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("read the __Host- cookie: %v", err)
+	}
+}
+
+func TestAllowHTTPClearsCookie(t *testing.T) {
+	checkExpired := func(t *testing.T, w *httptest.ResponseRecorder, name string) {
+		t.Helper()
+		cookies := w.Result().Cookies()
+		if len(cookies) != 1 {
+			t.Fatalf("got %d cookies, want one", len(cookies))
+		}
+		c := cookies[0]
+		if c.Name != name || c.Secure || !c.HttpOnly || c.Path != "/" || c.SameSite != http.SameSiteLaxMode || c.Domain != "" || c.MaxAge >= 0 || c.Value != "" || !c.Expires.Before(time.Now()) {
+			t.Fatalf("incorrect expired cookie attributes: %+v", c)
+		}
+	}
+	for _, tc := range []struct {
+		label string
+		cfg   Config
+		name  string
+	}{
+		{"default name", Config{AllowHTTP: true}, HTTPCookieName},
+		{"custom name", Config{AllowHTTP: true, CookieName: "inventory"}, "inventory"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			m := manager(t, NewMemoryStore(), tc.cfg)
+			c := issue(t, m, request())
+			if c.Name != tc.name {
+				t.Fatalf("issued cookie %q, want %q", c.Name, tc.name)
+			}
+			w := httptest.NewRecorder()
+			if err := m.Logout(w, request(c)); err != nil {
+				t.Fatal(err)
+			}
+			checkExpired(t, w, tc.name)
+			if _, err := m.Read(request(c)); !errors.Is(err, ErrInvalid) {
+				t.Fatal("logged-out session still active")
+			}
+			w = httptest.NewRecorder()
+			if err := m.ResetInvalidCookie(w, request(&http.Cookie{Name: tc.name, Value: "incomplete"})); err != nil {
+				t.Fatal(err)
+			}
+			checkExpired(t, w, tc.name)
+		})
+	}
+}
+
+func TestAllowHTTPCookieName(t *testing.T) {
+	longest := strings.Repeat("x", 4096-43)
+	for _, name := range []string{"__Host-app", "__Secure-app", "__app", "__", "a b", "a=b", "a;b", "ü", longest + "x"} {
+		if _, err := New(NewMemoryStore(), Config{AllowHTTP: true, CookieName: name}); err == nil || err.Error() != "session: invalid cookie name" {
+			t.Fatalf("invalid cookie name (%d bytes) %.24q: %v", len(name), name, err)
+		}
+	}
+	for _, name := range []string{"app", "_app", longest} {
+		m := manager(t, NewMemoryStore(), Config{AllowHTTP: true, CookieName: name})
+		c := issue(t, m, request())
+		if c.Name != name || c.Secure {
+			t.Fatalf("issued cookie %.24q", c.Name)
+		}
+	}
+	m := manager(t, NewMemoryStore(), Config{AllowHTTP: true, CookieName: longest})
+	if c := issue(t, m, request()); len(c.Name)+len(c.Value) != 4096 {
+		t.Fatal("failed to issue the longest supported cookie name")
+	}
+}

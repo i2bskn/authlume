@@ -81,7 +81,9 @@ Activity does not refresh the authentication time. Only a new complete login fol
 
 ## Apps sharing a host
 
-Set `session.Config{CookieName: "__Host-inventory"}` to give an app its own cookie. The empty setting uses `__Host-authlume`. The name must start with exactly `__Host-`, have a nonempty suffix and be a valid HTTP cookie name.
+Set `session.Config{CookieName: "__Host-inventory"}` to give an app its own cookie. The empty setting uses `__Host-authlume`. Unless `AllowHTTP` is set, the name must start with exactly `__Host-`, have a nonempty suffix and be a valid HTTP cookie name.
+
+Set `session.Config{AllowHTTP: true}` for an app that is served over plain HTTP. The cookie is then issued without `Secure`, its default name is `authlume`, and a custom name must be a valid HTTP cookie name that does not start with `__`. Many browsers, but not all, accept a `Secure` cookie from `http://localhost`. Browsers do not keep one from a host name inside a private network that is reached over HTTP, and that is where this setting is needed.
 
 Use a separate store, or a separate namespace in the store, for each app with independent authentication. Host cookies travel across paths and ports on the same host, so put mutually untrusted apps on separate hosts.
 

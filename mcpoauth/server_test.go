@@ -23,6 +23,9 @@ const (
 	testVerifier = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~"
 	testSecret   = "correct horse battery staple"
 	metadataURL  = "https://mcp.example/.well-known/oauth-protected-resource/mcp"
+
+	httpIssuer   = "http://auth.internal:8080"
+	httpResource = "http://mcp.internal:8080/mcp"
 )
 
 var testStart = time.Unix(1_800_000_000, 0).UTC()
@@ -149,6 +152,15 @@ func testConfig() Config {
 		Scopes:             []string{"read", "write", "admin"}, DefaultScopes: []string{"read"},
 		AccessTTL: time.Hour, RefreshIdle: 2 * time.Hour,
 	}
+}
+
+// allowHTTP turns the issuer, the resource and the three endpoints into http
+// URLs.
+func allowHTTP(c *Config) {
+	c.AllowHTTP = true
+	c.Issuer, c.Resource = httpIssuer, httpResource
+	c.AuthorizationEndpoint, c.TokenEndpoint = httpIssuer+"/authorize", httpIssuer+"/token"
+	c.RevocationEndpoint = httpIssuer + "/revoke"
 }
 
 func newFixture(t *testing.T, change ...func(*Config)) *fixture {
@@ -385,6 +397,34 @@ func TestNew(t *testing.T) {
 		{"reserved metadata", func(c *Config) { c.Metadata = map[string]any{"issuer": "https://other.example"} }, metadata},
 		{"reserved metadata list", func(c *Config) { c.Metadata = map[string]any{"scopes_supported": nil} }, metadata},
 		{"metadata without a JSON form", func(c *Config) { c.Metadata = map[string]any{"x": func() {}} }, metadata},
+		// Without AllowHTTP, each of the five URLs must be https.
+		{"http resource", func(c *Config) { c.Resource = "http://mcp.example/mcp" }, identifier},
+		{"http token endpoint", func(c *Config) { c.TokenEndpoint = "http://auth.example/token" }, endpoint},
+		{"http revocation endpoint", func(c *Config) { c.RevocationEndpoint = "http://auth.example/revoke" }, endpoint},
+		{"uppercase http resource", func(c *Config) { c.Resource = "HTTP://mcp.example/mcp" }, identifier},
+		{"all http without AllowHTTP", func(c *Config) { allowHTTP(c); c.AllowHTTP = false }, identifier},
+		// With AllowHTTP, each may be http and every other rule stays.
+		{"AllowHTTP with https", func(c *Config) { c.AllowHTTP = true }, ""},
+		{"AllowHTTP with http", allowHTTP, ""},
+		{"AllowHTTP with an http issuer only", func(c *Config) { c.AllowHTTP = true; c.Issuer = "http://auth.example" }, ""},
+		{"AllowHTTP with an http resource only", func(c *Config) { c.AllowHTTP = true; c.Resource = "http://mcp.example/mcp" }, ""},
+		{"AllowHTTP with one http endpoint", func(c *Config) { c.AllowHTTP = true; c.TokenEndpoint = "http://auth.example/token" }, ""},
+		{"AllowHTTP with one https endpoint", func(c *Config) { allowHTTP(c); c.RevocationEndpoint = testIssuer + "/revoke" }, ""},
+		{"AllowHTTP with an uppercase scheme", func(c *Config) { allowHTTP(c); c.Resource = "HTTP://mcp.internal:8080/mcp" }, ""},
+		{"AllowHTTP with an ftp issuer", func(c *Config) { allowHTTP(c); c.Issuer = "ftp://auth.internal" }, identifier},
+		{"AllowHTTP with an ftp resource", func(c *Config) { allowHTTP(c); c.Resource = "ftp://mcp.internal/mcp" }, identifier},
+		{"AllowHTTP with an ftp endpoint", func(c *Config) { allowHTTP(c); c.TokenEndpoint = "ftp://auth.internal/token" }, endpoint},
+		{"AllowHTTP without an issuer scheme", func(c *Config) { allowHTTP(c); c.Issuer = "auth.internal" }, identifier},
+		{"AllowHTTP without a resource scheme", func(c *Config) { allowHTTP(c); c.Resource = "//mcp.internal/mcp" }, identifier},
+		{"AllowHTTP without an endpoint scheme", func(c *Config) { allowHTTP(c); c.AuthorizationEndpoint = "//auth.internal/authorize" }, endpoint},
+		{"AllowHTTP with an uppercase issuer host", func(c *Config) { allowHTTP(c); c.Issuer = "http://Auth.internal" }, identifier},
+		{"AllowHTTP with an uppercase resource host", func(c *Config) { allowHTTP(c); c.Resource = "http://MCP.internal/mcp" }, identifier},
+		{"AllowHTTP with an issuer root slash", func(c *Config) { allowHTTP(c); c.Issuer = httpIssuer + "/" }, identifier},
+		{"AllowHTTP with a resource trailing slash", func(c *Config) { allowHTTP(c); c.Resource = httpResource + "/" }, identifier},
+		{"AllowHTTP with an issuer query", func(c *Config) { allowHTTP(c); c.Issuer = httpIssuer + "?x=1" }, identifier},
+		{"AllowHTTP with a resource fragment", func(c *Config) { allowHTTP(c); c.Resource = httpResource + "#x" }, identifier},
+		{"AllowHTTP with an endpoint query", func(c *Config) { allowHTTP(c); c.RevocationEndpoint += "?x=1" }, endpoint},
+		{"AllowHTTP with an endpoint fragment", func(c *Config) { allowHTTP(c); c.TokenEndpoint += "#x" }, endpoint},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := testConfig()
@@ -630,6 +670,11 @@ func TestAudienceBinding(t *testing.T) {
 	for name, other := range map[string]*Server{
 		"resource": f.peer(func(c *Config) { c.Resource = "https://mcp.example/other" }),
 		"issuer":   f.peer(func(c *Config) { c.Issuer = "https://other.example" }),
+		// The scheme is part of both identifiers.
+		"scheme": f.peer(func(c *Config) {
+			c.AllowHTTP = true
+			c.Issuer, c.Resource = "http://auth.example", "http://mcp.example/mcp"
+		}),
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := other.Verify(bearer(g.access)); !errors.Is(err, ErrInvalid) {
@@ -649,4 +694,146 @@ func TestAudienceBinding(t *testing.T) {
 	}
 	granted(t, f.refresh(g.refresh))
 	granted(t, post(t, f.Token, exchangeForm(code)))
+}
+
+func TestAllowHTTPMetadata(t *testing.T) {
+	f := newFixture(t, allowHTTP)
+	for name, tc := range map[string]struct {
+		handler http.HandlerFunc
+		want    map[string]any
+	}{
+		"authorization server": {f.Metadata, map[string]any{
+			"issuer": httpIssuer, "authorization_endpoint": httpIssuer + "/authorize",
+			"token_endpoint": httpIssuer + "/token", "revocation_endpoint": httpIssuer + "/revoke",
+		}},
+		"protected resource": {f.ResourceMetadata, map[string]any{
+			"resource": httpResource, "authorization_servers": []any{httpIssuer},
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			tc.handler(w, httptest.NewRequest(http.MethodGet, httpIssuer, nil))
+			var got map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			for member, want := range tc.want {
+				if !reflect.DeepEqual(got[member], want) {
+					t.Fatalf("%s is %v, want %v", member, got[member], want)
+				}
+			}
+		})
+	}
+	if f.MetadataPath() != "/.well-known/oauth-authorization-server" ||
+		f.ResourceMetadataPath() != "/.well-known/oauth-protected-resource/mcp" {
+		t.Fatalf("paths %q %q", f.MetadataPath(), f.ResourceMetadataPath())
+	}
+}
+
+// The metadata URL of a challenge takes the scheme of the resource, not that
+// of the issuer.
+func TestAllowHTTPChallenge(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*Config)
+		want   string
+	}{
+		{"http issuer and resource", allowHTTP, "http://mcp.internal:8080/.well-known/oauth-protected-resource/mcp"},
+		{"http issuer and https resource", func(c *Config) { allowHTTP(c); c.Resource = testResource }, metadataURL},
+		{"https issuer and http resource", func(c *Config) { c.AllowHTTP = true; c.Resource = httpResource },
+			"http://mcp.internal:8080/.well-known/oauth-protected-resource/mcp"},
+		{"https issuer and resource", func(c *Config) { c.AllowHTTP = true }, metadataURL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, tc.change)
+			next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("protected handler ran") })
+			w := httptest.NewRecorder()
+			f.Protect(next, "read").ServeHTTP(w, httptest.NewRequest(http.MethodGet, f.resource, nil))
+			want := `Bearer resource_metadata="` + tc.want + `", scope="read"`
+			if got := w.Header().Get("WWW-Authenticate"); w.Code != http.StatusUnauthorized || got != want {
+				t.Fatalf("status %d challenge %q, want %q", w.Code, got, want)
+			}
+		})
+	}
+}
+
+// A resource indicator matches only with the scheme of the configured
+// resource.
+func TestAllowHTTPResourceIndicator(t *testing.T) {
+	const httpsOfHTTPResource = "https://mcp.internal:8080/mcp"
+	for _, tc := range []struct {
+		name      string
+		change    func(*Config)
+		indicator string
+		match     bool
+	}{
+		{"http resource and http indicator", allowHTTP, httpResource, true},
+		{"http resource and http indicator with a trailing slash", allowHTTP, httpResource + "/", true},
+		{"http resource and https indicator", allowHTTP, httpsOfHTTPResource, false},
+		{"https resource and https indicator", func(c *Config) { c.AllowHTTP = true }, testResource, true},
+		{"https resource and http indicator", func(c *Config) { c.AllowHTTP = true }, "http://mcp.example/mcp", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, tc.change)
+			params := authParams()
+			params.Set("resource", tc.indicator)
+			_, err := f.Authorize(t.Context(), params.Encode())
+			var reject *RejectError
+			if tc.match && err != nil {
+				t.Fatalf("authorize: %v", err)
+			}
+			if !tc.match && (!errors.As(err, &reject) || reject.Code != "invalid_target") {
+				t.Fatalf("authorize: %v, want invalid_target", err)
+			}
+
+			// The same indicator at the token endpoint, for a code and for
+			// a refresh token that were issued without one.
+			params.Del("resource")
+			exchange := exchangeForm(f.code(params, "user"))
+			exchange.Set("resource", tc.indicator)
+			g := granted(t, post(t, f.Token, exchangeForm(f.code(params, "user"))))
+			refresh := refreshForm(g.refresh)
+			refresh.Set("resource", tc.indicator)
+			for grant, form := range map[string]url.Values{"authorization_code": exchange, "refresh_token": refresh} {
+				r := post(t, f.Token, form)
+				if tc.match {
+					granted(t, r)
+				} else if r.status != http.StatusBadRequest || r.body != `{"error":"invalid_target"}` {
+					t.Fatalf("%s: status %d body %q, want invalid_target", grant, r.status, r.body)
+				}
+			}
+		})
+	}
+}
+
+func TestAllowHTTPFlow(t *testing.T) {
+	f := newFixture(t, allowHTTP)
+	params := authParams()
+	params.Set("resource", httpResource)
+	if _, err := f.Authorize(t.Context(), params.Encode()); err != nil {
+		t.Fatal(err)
+	}
+	_, redirect, err := f.Approve(t.Context(), params.Encode(), "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(redirect)
+	if err != nil || u.Query().Get("iss") != httpIssuer || !validValue(u.Query().Get("code")) {
+		t.Fatalf("redirect %q: %v", redirect, err)
+	}
+
+	exchange := exchangeForm(u.Query().Get("code"))
+	exchange.Set("resource", httpResource)
+	g := granted(t, post(t, f.Token, exchange))
+	access, err := f.Verify(bearer(g.access))
+	if err != nil || access.ConnectionID != g.id || access.Subject != "user" || !access.Has("read", "write") {
+		t.Fatalf("access %+v, %v", access, err)
+	}
+
+	refresh := refreshForm(g.refresh)
+	refresh.Set("resource", httpResource)
+	next := granted(t, post(t, f.Token, refresh))
+	if next.id != g.id || f.valid(g.access) || !f.valid(next.access) {
+		t.Fatal("the refresh did not replace the access token")
+	}
 }

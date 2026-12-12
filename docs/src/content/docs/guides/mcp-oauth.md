@@ -25,6 +25,8 @@ oauth, err := mcpoauth.New(mcpoauth.Config{
 
 Construct one server per MCP resource. `Issuer` and `Resource` are canonical HTTPS URLs and enter the key derivation of every code and token, so changing either spelling invalidates everything outstanding.
 
+By default `Issuer`, `Resource`, the three endpoints and the registration endpoint must be HTTPS URLs, so a mistyped scheme fails in `New`. Set `AllowHTTP: true` to accept `http` as well, for a server that is reached without TLS: on a loopback address, or inside a private network whose transport is already protected. The package does not look at the host, so the application decides where plain HTTP is acceptable. The scheme is part of both identifiers and enters the key derivation: switching between `http` and `https` invalidates every outstanding code and token.
+
 `lookup` is a `mcpoauth.ClientLookup` that returns the application's own client records. Validate each record with `Client.Validate` when it is registered. It may be nil when [clients without registration](#clients-without-registration) are enabled and the application registers none itself.
 
 `mcpoauth.NewMemoryStore` serves one process. For a shared deployment, implement `mcpoauth.Store` as described in [Store and operations](/authlume/reference/mcp-store/).
@@ -209,6 +211,7 @@ Allow an operation only when both `Access.Scopes` and the user's current permiss
 - For a client from a metadata document or a registration, a scope above `DynamicScopes` is dropped from an authorization request instead of rejected.
 - A metadata document is refused when it lists a shared-secret authentication method or does not allow `none`, and a token request from its client that carries any credential is refused with `invalid_client`.
 - Only the well-known NAT64 prefix `64:ff9b::/96` is checked for an embedded private IPv4 address. On a network with its own NAT64 prefix, restrict outbound traffic in the network as well. Metadata documents cannot be fetched where outbound traffic must go through a proxy.
+- `Config.AllowHTTP` accepts `http` for the issuer and resource identifiers, which RFC 8414 and RFC 9728 define as `https` URLs. It is off by default, and a client may refuse an `http` issuer.
 
 ## Try the example
 

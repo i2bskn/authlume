@@ -15,7 +15,9 @@ import (
 )
 
 const (
-	CookieName      = "__Host-authlume"
+	CookieName = "__Host-authlume"
+	// HTTPCookieName is the default cookie name when Config.AllowHTTP is set.
+	HTTPCookieName  = "authlume"
 	DefaultIdle     = 24 * time.Hour
 	DefaultAbsolute = 7 * 24 * time.Hour
 )
@@ -70,11 +72,23 @@ type Store interface {
 // default for that field. Now defaults to time.Now and must be concurrency-safe.
 type Config struct {
 	// CookieName defaults to __Host-authlume. A custom name must be a valid
-	// __Host- cookie name and fit the 4096-byte name-plus-value limit.
+	// __Host- cookie name and fit the 4096-byte name-plus-value limit. With
+	// AllowHTTP it defaults to HTTPCookieName, and a custom name must be a
+	// valid cookie name that does not start with "__" and fits the same limit.
 	CookieName string
-	Idle       time.Duration
-	Absolute   time.Duration
-	Now        func() time.Time
+	// AllowHTTP issues the cookie without the Secure attribute, so that a
+	// browser keeps it for an origin served over plain HTTP: a loopback address
+	// or a host inside a private network whose transport is already protected.
+	// The cookie keeps Path=/, HttpOnly, SameSite=Lax and no Domain attribute.
+	// CookieName then defaults to HTTPCookieName, and a custom name must not
+	// start with "__": browsers reserve such names for cookie prefixes, which
+	// they match without regard to case, and drop a cookie with a __Host- or
+	// __Secure- prefix that lacks Secure. Every name that starts with "__" is
+	// therefore rejected. The zero value keeps the __Host- cookie.
+	AllowHTTP bool
+	Idle      time.Duration
+	Absolute  time.Duration
+	Now       func() time.Time
 }
 
 type Manager struct {
@@ -88,9 +102,16 @@ func New(store Store, cfg Config) (*Manager, error) {
 	}
 	if cfg.CookieName == "" {
 		cfg.CookieName = CookieName
+		if cfg.AllowHTTP {
+			cfg.CookieName = HTTPCookieName
+		}
 	}
 	const prefix = "__Host-"
-	if !strings.HasPrefix(cfg.CookieName, prefix) || len(cfg.CookieName) == len(prefix) ||
+	validPrefix := strings.HasPrefix(cfg.CookieName, prefix) && len(cfg.CookieName) != len(prefix)
+	if cfg.AllowHTTP {
+		validPrefix = !strings.HasPrefix(cfg.CookieName, "__")
+	}
+	if !validPrefix ||
 		len(cfg.CookieName) > 4096-base64.RawURLEncoding.EncodedLen(32) ||
 		(&http.Cookie{Name: cfg.CookieName}).Valid() != nil {
 		return nil, errors.New("session: invalid cookie name")
@@ -143,7 +164,7 @@ func (m *Manager) cookie(value string, expires time.Time) *http.Cookie {
 	}
 	return &http.Cookie{
 		Name: m.cfg.CookieName, Value: value, Expires: expires.UTC(), Path: "/",
-		Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		Secure: !m.cfg.AllowHTTP, HttpOnly: true, SameSite: http.SameSiteLaxMode,
 	}
 }
 

@@ -63,7 +63,8 @@ The cookie is host-only and named `__Host-authlume` by default, with `Path=/`, `
 
 - **Ambiguous cookies are rejected, not guessed.** Two cookies with the session's name, or a value that is not in canonical form, return `ErrInvalid` on `Read`, `Touch`, `Issue` and `Logout` without changing the store or writing headers.
 - **Headers are written only after the store succeeded.** A failed `Issue` leaves no cookie, and a failed `Logout` does not appear to have signed the user out.
-- **A custom name must keep the `__Host-` prefix**, so the browser enforces `Secure`, `Path=/` and the absence of a `Domain` attribute. `New` rejects any other name.
+- **A custom name must keep the `__Host-` prefix** unless `AllowHTTP` is set, so the browser enforces `Secure`, `Path=/` and the absence of a `Domain` attribute. `New` rejects any other name.
+- **`AllowHTTP` drops `Secure` and the prefix.** The cookie is named `authlume` by default and keeps `Path=/`, `HttpOnly`, `SameSite=Lax` and no `Domain` attribute, but the browser no longer enforces them. `New` rejects every name that starts with `__`: browsers reserve such names for cookie prefixes and drop a prefixed cookie that lacks `Secure`.
 
 ### Lifetimes and activity
 
@@ -105,7 +106,7 @@ Do not guess other paths, domains or cookie names to clear. A cookie outside thi
 
 ## Browser flows
 
-Serve every browser flow over HTTPS and protect every state-changing route against CSRF: login before a session exists, activity updates, reauthentication, cookie reset and logout. Register mutations as POST handlers only. The samples wrap their whole router in Go's `http.NewCrossOriginProtection`.
+Serve every browser flow over HTTPS. `AllowHTTP` in `session` and `mcpoauth` is an explicit choice for a deployment that is reached without TLS: a loopback address, or a private network whose transport is already protected. Protect every state-changing route against CSRF: login before a session exists, activity updates, reauthentication, cookie reset and logout. Register mutations as POST handlers only. The samples wrap their whole router in Go's `http.NewCrossOriginProtection`.
 
 ## References
 

@@ -34,6 +34,34 @@ Every flow has a Begin call and a Finish call. Begin returns options for the bro
 
 A ceremony lives for five minutes and is consumed by its Finish call, even when that call fails.
 
+## Several origins and local development
+
+`webauthn.New` takes one HTTPS origin and uses its hostname as the RP ID. `webauthn.NewWithConfig` takes several origins and an explicit RP ID. Pass the origins of the pages that run the ceremonies. Every origin's host must equal the RP ID or be a subdomain of it.
+
+```go
+keys, err := webauthn.NewWithConfig(webauthn.Config{
+	RPID:        "example.com",
+	Origins:     []string{"https://app.example.com", "https://admin.example.com"},
+	DisplayName: "Example App",
+}, credentials, ceremonies)
+```
+
+A credential registered on one of the origins works on all of them. A ceremony started on one origin may finish on another.
+
+For local development, `AllowHTTP` accepts an `http` origin whose host is `localhost`, on any port. The RP ID is then `localhost`. An IP address such as `127.0.0.1` and a name such as `app.localhost` are rejected.
+
+```go
+keys, err := webauthn.NewWithConfig(webauthn.Config{
+	Origins:     []string{"http://localhost:3000"},
+	DisplayName: "Example App",
+	AllowHTTP:   true,
+}, credentials, ceremonies)
+```
+
+- **The RP ID is bound into every credential.** Changing it later makes every existing credential unusable. Choose it before the first enrollment.
+- **A parent domain trusts every host under it.** With `RPID: "example.com"`, any host under `example.com` can start ceremonies for that RP ID. Do not use a domain with hosts that you do not trust or where users can publish content. [Deployments](/authlume/guides/deployments/#what-each-option-gives-up) lists what this gives up.
+- **Adding or removing an origin** leaves credentials intact. Ceremonies in progress at the switch fail, because the ceremony keys change. Ceremonies no longer pass on a removed origin.
+
 ## Second factor
 
 ### Register a key
@@ -137,4 +165,4 @@ Concurrent or stale ceremonies can fail on the version check. The user then star
 
 ## Try the example
 
-The [password and WebAuthn example](https://github.com/i2bskn/authlume/tree/main/examples/webauthn) runs both flows over HTTPS on a loopback address, including the browser-side JavaScript. Its README shows how to start it.
+The [password and WebAuthn example](https://github.com/i2bskn/authlume/tree/main/examples/webauthn) runs both flows over HTTPS on a loopback address, or with `-http` over plain HTTP on `http://localhost`, including the browser-side JavaScript. Its README shows how to start it.

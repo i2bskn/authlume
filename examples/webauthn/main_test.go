@@ -396,3 +396,63 @@ func TestPasskeyInsertPolicy(t *testing.T) {
 		t.Fatal("update changed the passkey marker", rows, err)
 	}
 }
+
+func TestPlainHTTPFlow(t *testing.T) {
+	d := newDeployment(true)
+	code := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	h, err := newDemo(d, "demo password", code, new(demoStore), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(method, path, from string, body io.Reader, contentType string, want int, cookies ...*http.Cookie) *http.Response {
+		t.Helper()
+		r := httptest.NewRequest(method, d.origin+path, body)
+		if from != "" {
+			r.Header.Set("Origin", from)
+		}
+		if contentType != "" {
+			r.Header.Set("Content-Type", contentType)
+		}
+		for _, ck := range cookies {
+			r.AddCookie(ck)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		res := w.Result()
+		t.Cleanup(func() { res.Body.Close() })
+		if res.StatusCode != want {
+			t.Fatalf("%s: got %d want %d", path, res.StatusCode, want)
+		}
+		for _, ck := range res.Cookies() {
+			if ck.Secure {
+				t.Fatalf("%s: cookie %s has Secure", path, ck.Name)
+			}
+		}
+		return res
+	}
+	values := url.Values{"username": {"demo"}, "password": {"demo password"}, "code": {code}}
+	const form = "application/x-www-form-urlencoded"
+
+	send("POST", "/register/begin", origin, strings.NewReader(values.Encode()), form, 403)
+	res := send("POST", "/register/begin", d.origin, strings.NewReader(values.Encode()), form, 200)
+	flow := cookie(t, res, d.flowCookie)
+	if !flow.HttpOnly || flow.SameSite != http.SameSiteStrictMode || flow.Path != "/" || flow.MaxAge != 300 {
+		t.Fatal("invalid transaction cookie scope or lifetime")
+	}
+	key := webauthntest.New(t)
+	response := key.Registration(t, challenge(t, res), d.origin, "localhost", byte(protocol.FlagUserPresent))
+	send("POST", "/register/finish", d.origin, bytes.NewReader(response), "application/json", 204, flow)
+
+	values.Del("code")
+	res = send("POST", "/login/begin", d.origin, strings.NewReader(values.Encode()), form, 200)
+	assertion := webauthntest.Assertion{
+		Client: protocol.CollectedClientData{Type: protocol.AssertCeremony, Origin: d.origin, Challenge: challenge(t, res)},
+		RPID:   "localhost", UserHandle: demoSubject, Flags: byte(protocol.FlagUserPresent), Count: 1,
+	}
+	res = send("POST", "/login/finish", d.origin, bytes.NewReader(key.Sign(t, assertion)), "application/json", 204, cookie(t, res, d.flowCookie))
+	session := cookie(t, res, d.sessionCookie)
+	if session.Value == "" || !session.HttpOnly {
+		t.Fatal("invalid session cookie")
+	}
+	send("GET", "/protected", "", nil, "", 200, session)
+}

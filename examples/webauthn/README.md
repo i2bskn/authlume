@@ -30,6 +30,16 @@ To try passkey sign-in without a username:
 
 Five begin requests per minute share one budget for the demo account, including unauthenticated passkey sign-in. Adding a passkey is authorized by the fresh session and does not consume the budget. Do not copy this limit to production; limit per account and per client instead. Pending transactions expire after five minutes. Each finish consumes one transaction. Restarting this in-memory demo discards credentials, transactions and sessions and reopens first enrollment. Use a new code on restart. A production account needs durable enrollment state, even when its last key is lost or revoked.
 
+## Run over plain HTTP for local development
+
+Add `-http` to serve the demo at <http://localhost:8445/> without TLS. `-cert` and `-key` are then not needed, so skip the certificate. Set the other variables as above.
+
+```bash
+go run ./examples/webauthn -http
+```
+
+Open <http://localhost:8445/>, not `http://127.0.0.1:8445/`. An IP address cannot be an RP ID, so WebAuthn fails on `127.0.0.1`. With `-http` the demo uses `webauthn.NewWithConfig` with `AllowHTTP`, issues the transaction cookie `authlume-webauthn-flow` without `Secure`, and uses `session.Config{AllowHTTP: true, CookieName: "authlume-webauthn"}`. Use `-http` only on your own machine.
+
 ## Integrate with an application
 
 See the [documentation](https://docs.i2bskn.com/authlume/guides/webauthn/).

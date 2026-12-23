@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -70,30 +71,91 @@ type Store interface {
 	Update(ctx context.Context, subject, version string, credential Credential) error
 }
 
-// Verifier is configured once for the application's trusted origin.
+// Verifier is configured once for the application's trusted origins and RP ID.
 type Verifier struct {
-	origin      string
+	origins     []string
+	namespace   string
 	rpID        string
 	rp          *wa.WebAuthn
 	credentials Store
 	ceremonies  CeremonyStore
 }
 
+// Config configures a Verifier for one relying party.
+type Config struct {
+	// RPID is the relying party ID that credentials are bound to. Every origin's
+	// host must equal it or be a subdomain of it. When empty, every origin must
+	// have the same host, which becomes the RP ID.
+	RPID string
+	// Origins lists the web origins (scheme and host, optionally a port) of the
+	// pages that run ceremonies. At least one is required.
+	Origins []string
+	// DisplayName is the relying party name that authenticators show.
+	DisplayName string
+	// AllowHTTP accepts http origins whose host is localhost, for local
+	// development.
+	AllowHTTP bool
+}
+
 // New pins a single HTTPS origin (scheme and host, optionally a port) and
-// uses its hostname as the RP ID. Supply trusted configuration at startup.
-// Verifiers for the same origin may share both stores across processes.
+// uses its hostname as the RP ID. It is NewWithConfig with that one origin.
+// Supply trusted configuration at startup. Verifiers for the same origin may
+// share both stores across processes.
 func New(origin, displayName string, credentials Store, ceremonies CeremonyStore) (*Verifier, error) {
-	u, err := url.Parse(origin)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || origin != "https://"+u.Host || displayName == "" ||
-		credentials == nil || ceremonies == nil {
-		return nil, errors.New("webauthn: expected an HTTPS origin, display name and stores")
+	return NewWithConfig(Config{Origins: []string{origin}, DisplayName: displayName}, credentials, ceremonies)
+}
+
+// NewWithConfig builds a Verifier for one RP ID and one or more origins.
+// Supply trusted configuration at startup.
+//
+// The RP ID is bound into every credential. Changing it later makes every
+// existing credential unusable. Adding or removing an origin leaves credentials
+// intact, but it changes the namespace of ceremony keys: ceremonies in progress
+// at the switch fail, also while old and new versions run side by side during a
+// rolling deployment. Ceremonies no longer pass on a removed origin.
+//
+// A ceremony started on any of the origins may finish on any of them.
+// Verifiers with the same configuration may share both stores across processes.
+func NewWithConfig(cfg Config, credentials Store, ceremonies CeremonyStore) (*Verifier, error) {
+	if credentials == nil || ceremonies == nil || cfg.DisplayName == "" {
+		return nil, errors.New("webauthn: display name and stores are required")
 	}
-	// Match the browser's serialized origin, including any nondefault port.
-	origin = "https://" + strings.TrimSuffix(strings.ToLower(u.Host), ":443")
-	rpID := strings.ToLower(u.Hostname())
+	if len(cfg.Origins) == 0 {
+		return nil, errors.New("webauthn: at least one origin is required")
+	}
+	origins := make([]string, 0, len(cfg.Origins))
+	hosts := make([]string, 0, len(cfg.Origins))
+	for _, raw := range cfg.Origins {
+		origin, host, ok := normalizeOrigin(raw, cfg.AllowHTTP)
+		if !ok {
+			return nil, fmt.Errorf("webauthn: invalid origin %q", raw)
+		}
+		origins = append(origins, origin)
+		hosts = append(hosts, host)
+	}
+	for i, origin := range origins {
+		if slices.Contains(origins[:i], origin) {
+			return nil, errors.New("webauthn: duplicate origin")
+		}
+	}
+	rpID := strings.ToLower(cfg.RPID)
+	if rpID == "" {
+		rpID = hosts[0]
+		for _, h := range hosts[1:] {
+			if h != rpID {
+				return nil, errors.New("webauthn: RPID is required when origins have different hosts")
+			}
+		}
+	} else {
+		for i, h := range hosts {
+			if h != rpID && !strings.HasSuffix(h, "."+rpID) {
+				return nil, fmt.Errorf("webauthn: origin %q is outside RPID %q", origins[i], rpID)
+			}
+		}
+	}
 	timeout := wa.TimeoutConfig{Enforce: true, Timeout: 5 * time.Minute}
 	rp, err := wa.New(&wa.Config{
-		RPID: rpID, RPDisplayName: displayName, RPOrigins: []string{origin},
+		RPID: rpID, RPDisplayName: cfg.DisplayName, RPOrigins: slices.Clone(origins),
 		AuthenticatorSelection: protocol.AuthenticatorSelection{
 			ResidentKey:      protocol.ResidentKeyRequirementPreferred,
 			UserVerification: protocol.VerificationPreferred,
@@ -108,7 +170,47 @@ func New(origin, displayName string, credentials Store, ceremonies CeremonyStore
 	if err != nil {
 		return nil, err
 	}
-	return &Verifier{origin: origin, rpID: rpID, rp: rp, credentials: credentials, ceremonies: ceremonies}, nil
+	return &Verifier{
+		origins: origins, namespace: ceremonyNamespace(rpID, origins, hosts), rpID: rpID,
+		rp: rp, credentials: credentials, ceremonies: ceremonies,
+	}, nil
+}
+
+// normalizeOrigin checks raw and returns the browser's serialized origin,
+// including any nondefault port, and the lowercase hostname.
+func normalizeOrigin(raw string, allowHTTP bool) (origin, host string, ok bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return "", "", false
+	}
+	host = strings.ToLower(u.Hostname())
+	var defaultPort string
+	switch {
+	case u.Scheme == "https":
+		defaultPort = ":443"
+	case u.Scheme == "http" && allowHTTP && host == "localhost":
+		defaultPort = ":80"
+	default:
+		return "", "", false
+	}
+	// Reject paths, queries, fragments, userinfo, a trailing slash and an
+	// uppercase scheme.
+	if raw != u.Scheme+"://"+u.Host {
+		return "", "", false
+	}
+	return u.Scheme + "://" + strings.TrimSuffix(strings.ToLower(u.Host), defaultPort), host, true
+}
+
+// ceremonyNamespace keeps the origin itself for a single origin whose host is
+// the RP ID, so keys match those of earlier releases. No origin starts with
+// "rp\x00", so the two forms never collide.
+func ceremonyNamespace(rpID string, origins, hosts []string) string {
+	if len(origins) == 1 && hosts[0] == rpID {
+		return origins[0]
+	}
+	sorted := slices.Clone(origins)
+	slices.Sort(sorted)
+	return "rp\x00" + rpID + "\x00" + strings.Join(sorted, "\x00")
 }
 
 type account struct {
@@ -181,9 +283,9 @@ func validHandle(s string) bool {
 	return err == nil && len(b) == 32
 }
 
-// The origin namespace isolates verifiers sharing a ceremony store.
+// The namespace isolates verifiers sharing a ceremony store.
 func (v *Verifier) key(handle string) Key {
-	return sha256.Sum256([]byte("authlume-webauthn\x00" + v.origin + "\x00" + handle))
+	return sha256.Sum256([]byte("authlume-webauthn\x00" + v.namespace + "\x00" + handle))
 }
 
 func (v *Verifier) start(ctx context.Context, purpose, subject string, options any, session *wa.SessionData) (json.RawMessage, string, error) {
@@ -324,7 +426,7 @@ func (v *Verifier) finishRegistration(ctx context.Context, handle string, respon
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
-	if parsed.Response.CollectedClientData.Origin != v.origin {
+	if !slices.Contains(v.origins, parsed.Response.CollectedClientData.Origin) {
 		return "", ErrInvalid
 	}
 	flags := parsed.Response.AttestationObject.AuthData.Flags
@@ -379,7 +481,7 @@ func (v *Verifier) FinishVerification(ctx context.Context, handle string, respon
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
-	if parsed.Response.CollectedClientData.Origin != v.origin || parsed.ID != base64.RawURLEncoding.EncodeToString(parsed.RawID) {
+	if !slices.Contains(v.origins, parsed.Response.CollectedClientData.Origin) || parsed.ID != base64.RawURLEncoding.EncodeToString(parsed.RawID) {
 		return "", ErrInvalid
 	}
 	a, err := v.load(ctx, rec.Subject, "", false)
@@ -440,7 +542,7 @@ func (v *Verifier) FinishPasskeyLogin(ctx context.Context, handle string, respon
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
-	if parsed.Response.CollectedClientData.Origin != v.origin || parsed.ID != base64.RawURLEncoding.EncodeToString(parsed.RawID) {
+	if !slices.Contains(v.origins, parsed.Response.CollectedClientData.Origin) || parsed.ID != base64.RawURLEncoding.EncodeToString(parsed.RawID) {
 		return "", ErrInvalid
 	}
 	// The user handle is unauthenticated until the signature verifies.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -1211,5 +1212,269 @@ func TestUnrequestedExtensionOutputsAreIgnored(t *testing.T) {
 	response = withExtensionOutputs(t, k.Sign(t, validAssertion(challenge, "alice", 1)))
 	if subject, err := v.FinishVerification(t.Context(), handle, response); err != nil || subject != "alice" {
 		t.Fatalf("verification with unrequested outputs: %q, %v", subject, err)
+	}
+}
+
+func newConfigured(t *testing.T, cfg Config, store *testStore, ceremonies CeremonyStore) *Verifier {
+	t.Helper()
+	if cfg.DisplayName == "" {
+		cfg.DisplayName = "Test"
+	}
+	v, err := NewWithConfig(cfg, store, ceremonies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+// registerAt registers k for subject with a response from origin, signed for rpID.
+func registerAt(t *testing.T, v *Verifier, k webauthntest.Key, subject, origin, rpID string) error {
+	t.Helper()
+	challenge, handle := beginRegistration(t, v, subject)
+	got, err := v.FinishRegistration(t.Context(), handle, k.Registration(t, challenge, origin, rpID, present))
+	if err == nil && got != subject {
+		t.Fatalf("registered %q for %q", got, subject)
+	}
+	if err != nil && got != "" {
+		t.Fatalf("returned subject %q with %v", got, err)
+	}
+	return err
+}
+
+// verifyAt completes a second-factor verification with a response from origin,
+// signed for rpID.
+func verifyAt(t *testing.T, v *Verifier, k webauthntest.Key, subject, origin, rpID string, count uint32) error {
+	t.Helper()
+	challenge, handle := start(t, v, subject)
+	a := validAssertion(challenge, subject, count)
+	a.Client.Origin, a.RPID = origin, rpID
+	got, err := v.FinishVerification(t.Context(), handle, k.Sign(t, a))
+	if err == nil && got != subject {
+		t.Fatalf("verified %q for %q", got, subject)
+	}
+	if err != nil && got != "" {
+		t.Fatalf("returned subject %q with %v", got, err)
+	}
+	return err
+}
+
+func TestNewWithConfigErrors(t *testing.T) {
+	s, c := newTestStore(), newTestCeremonies()
+	for name, tc := range map[string]struct {
+		cfg         Config
+		credentials Store
+		ceremonies  CeremonyStore
+	}{
+		"nil credential store": {cfg: Config{Origins: []string{testOrigin}, DisplayName: "Test"}, ceremonies: c},
+		"nil ceremony store":   {cfg: Config{Origins: []string{testOrigin}, DisplayName: "Test"}, credentials: s},
+		"empty display name":   {cfg: Config{Origins: []string{testOrigin}}, credentials: s, ceremonies: c},
+		"no origins":           {cfg: Config{DisplayName: "Test"}, credentials: s, ceremonies: c},
+		"empty origin":         {cfg: Config{Origins: []string{""}}},
+		"no host":              {cfg: Config{Origins: []string{"https://"}}},
+		"path":                 {cfg: Config{Origins: []string{"https://a.example/path"}}},
+		"query":                {cfg: Config{Origins: []string{"https://a.example?x"}}},
+		"fragment":             {cfg: Config{Origins: []string{"https://a.example#f"}}},
+		"userinfo":             {cfg: Config{Origins: []string{"https://u@a.example"}}},
+		"trailing slash":       {cfg: Config{Origins: []string{"https://a.example/"}}},
+		"uppercase scheme":     {cfg: Config{Origins: []string{"HTTPS://a.example"}}},
+		"http without opt-in":  {cfg: Config{Origins: []string{"http://localhost:3000"}}},
+		"http loopback IP":     {cfg: Config{Origins: []string{"http://127.0.0.1:3000"}, AllowHTTP: true}},
+		"http other host":      {cfg: Config{Origins: []string{"http://a.example"}, AllowHTTP: true}},
+		"http localhost-like":  {cfg: Config{Origins: []string{"http://localhostx"}, AllowHTTP: true}},
+		"http localhost subdomain": {
+			cfg: Config{Origins: []string{"http://app.localhost:5173"}, AllowHTTP: true},
+		},
+		"duplicate":       {cfg: Config{Origins: []string{"https://a.example", "https://A.EXAMPLE:443"}}},
+		"different hosts": {cfg: Config{Origins: []string{"https://a.example", "https://b.example"}}},
+		"outside RPID":    {cfg: Config{RPID: "example.com", Origins: []string{"https://example.net"}}},
+		"suffix without domain boundary": {
+			cfg: Config{RPID: "example.com", Origins: []string{"https://notexample.com"}},
+		},
+		"IP RPID": {cfg: Config{RPID: "127.0.0.1", Origins: []string{"https://127.0.0.1"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, credentials, ceremonies := tc.cfg, tc.credentials, tc.ceremonies
+			if credentials == nil && ceremonies == nil {
+				credentials, ceremonies = s, c
+				if cfg.DisplayName == "" {
+					cfg.DisplayName = "Test"
+				}
+			}
+			if v, err := NewWithConfig(cfg, credentials, ceremonies); err == nil || v != nil {
+				t.Fatalf("accepted %+v", cfg)
+			}
+		})
+	}
+}
+
+func TestMultipleOrigins(t *testing.T) {
+	const (
+		rpID  = "example.com"
+		app   = "https://app.example.com"
+		admin = "https://admin.example.com"
+		other = "https://other.example.com"
+	)
+	store := newTestStore()
+	v := newConfigured(t, Config{RPID: rpID, Origins: []string{app, admin}}, store, newTestCeremonies())
+
+	options, _, err := v.BeginRegistration(t.Context(), "alice", "Alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id := creation(t, options).Response.RelyingParty.ID; id != rpID {
+		t.Fatalf("rp.id = %q, want %q", id, rpID)
+	}
+
+	k := webauthntest.New(t)
+	if err := registerAt(t, v, k, "alice", app, rpID); err != nil {
+		t.Fatal("register on app", err)
+	}
+	if err := verifyAt(t, v, k, "alice", admin, rpID, 1); err != nil {
+		t.Fatal("verify on admin", err)
+	}
+
+	passkey := webauthntest.New(t)
+	challenge, handle := beginPasskeyRegistration(t, v, "bob")
+	if subject, err := v.FinishPasskeyRegistration(t.Context(), handle, passkey.Registration(t, challenge, admin, rpID, verified)); err != nil || subject != "bob" {
+		t.Fatal("passkey register on admin", subject, err)
+	}
+	challenge, handle = startPasskey(t, v)
+	a := passkeyAssertion(challenge, "bob", verified, 1)
+	a.Client.Origin, a.RPID = app, rpID
+	if subject, err := v.FinishPasskeyLogin(t.Context(), handle, passkey.Sign(t, a)); err != nil || subject != "bob" {
+		t.Fatal("passkey sign-in on app", subject, err)
+	}
+
+	t.Run("unlisted origin", func(t *testing.T) {
+		if err := registerAt(t, v, webauthntest.New(t), "alice", other, rpID); !errors.Is(err, ErrInvalid) {
+			t.Fatal("registration", err)
+		}
+		if err := verifyAt(t, v, k, "alice", other, rpID, 2); !errors.Is(err, ErrInvalid) {
+			t.Fatal("verification", err)
+		}
+		challenge, handle := startPasskey(t, v)
+		a := passkeyAssertion(challenge, "bob", verified, 2)
+		a.Client.Origin, a.RPID = other, rpID
+		subject, err := v.FinishPasskeyLogin(t.Context(), handle, passkey.Sign(t, a))
+		wantFailure(t, subject, err, ErrInvalid)
+	})
+
+	t.Run("RP ID hash of the origin host", func(t *testing.T) {
+		if err := registerAt(t, v, webauthntest.New(t), "alice", app, "app.example.com"); !errors.Is(err, ErrInvalid) {
+			t.Fatal("registration", err)
+		}
+		if err := verifyAt(t, v, k, "alice", app, "app.example.com", 3); !errors.Is(err, ErrInvalid) {
+			t.Fatal("verification", err)
+		}
+	})
+
+	for _, origin := range []string{"https://APP.example.com", "https://app.example.com:443"} {
+		t.Run("exact match "+origin, func(t *testing.T) {
+			if err := registerAt(t, v, webauthntest.New(t), "alice", origin, rpID); !errors.Is(err, ErrInvalid) {
+				t.Fatal("registration", err)
+			}
+			if err := verifyAt(t, v, k, "alice", origin, rpID, 4); !errors.Is(err, ErrInvalid) {
+				t.Fatal("verification", err)
+			}
+		})
+	}
+}
+
+func TestRPIDDefault(t *testing.T) {
+	const port = "https://a.example:8443"
+	v := newConfigured(t, Config{Origins: []string{"https://a.example", port}}, newTestStore(), newTestCeremonies())
+	if v.rpID != "a.example" {
+		t.Fatalf("RP ID = %q", v.rpID)
+	}
+	options, _, err := v.BeginRegistration(t.Context(), "alice", "Alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id := creation(t, options).Response.RelyingParty.ID; id != "a.example" {
+		t.Fatalf("rp.id = %q", id)
+	}
+	if err := registerAt(t, v, webauthntest.New(t), "alice", "https://a.example", "a.example"); err != nil {
+		t.Fatal("default port", err)
+	}
+	if err := registerAt(t, v, webauthntest.New(t), "bob", port, "a.example"); err != nil {
+		t.Fatal("nondefault port", err)
+	}
+}
+
+func TestAllowHTTPLocalhost(t *testing.T) {
+	const origin = "http://localhost:3000"
+	v := newConfigured(t, Config{Origins: []string{origin}, AllowHTTP: true}, newTestStore(), newTestCeremonies())
+	options, _, err := v.BeginRegistration(t.Context(), "alice", "Alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id := creation(t, options).Response.RelyingParty.ID; id != "localhost" {
+		t.Fatalf("rp.id = %q", id)
+	}
+	k := webauthntest.New(t)
+	if err := registerAt(t, v, k, "alice", origin, "localhost"); err != nil {
+		t.Fatal("register", err)
+	}
+	if err := verifyAt(t, v, k, "alice", origin, "localhost", 1); err != nil {
+		t.Fatal("verify", err)
+	}
+
+	canonical := newConfigured(t, Config{Origins: []string{"http://LOCALHOST:80"}, AllowHTTP: true}, newTestStore(), newTestCeremonies())
+	if len(canonical.origins) != 1 || canonical.origins[0] != "http://localhost" {
+		t.Fatalf("origins = %q", canonical.origins)
+	}
+	if err := registerAt(t, canonical, webauthntest.New(t), "alice", "http://localhost", "localhost"); err != nil {
+		t.Fatal("canonical origin", err)
+	}
+
+	secure := newConfigured(t, Config{Origins: []string{testOrigin}, AllowHTTP: true}, newTestStore(), newTestCeremonies())
+	if err := registerAt(t, secure, webauthntest.New(t), "alice", testOrigin, testRPID); err != nil {
+		t.Fatal("https with AllowHTTP", err)
+	}
+}
+
+func TestNewRejectsHTTP(t *testing.T) {
+	if v, err := New("http://localhost:3000", "Test", newTestStore(), newTestCeremonies()); err == nil || v != nil {
+		t.Fatal("New accepted an http origin")
+	}
+}
+
+func TestCeremonyKeyNamespace(t *testing.T) {
+	const handle = "handle"
+	s, c := newTestStore(), newTestCeremonies()
+	single, err := New(testOrigin, "Test", s, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configured := newConfigured(t, Config{Origins: []string{testOrigin}}, s, c)
+	want := Key(sha256.Sum256([]byte("authlume-webauthn\x00" + testOrigin + "\x00" + handle)))
+	if single.key(handle) != want || configured.key(handle) != want {
+		t.Fatal("single-origin key changed")
+	}
+
+	const (
+		app   = "https://app.example.com"
+		admin = "https://admin.example.com"
+	)
+	forward := newConfigured(t, Config{RPID: "example.com", Origins: []string{app, admin}}, s, c)
+	backward := newConfigured(t, Config{RPID: "example.com", Origins: []string{admin, app}}, s, c)
+	if forward.key(handle) != backward.key(handle) {
+		t.Fatal("origin order changed the key")
+	}
+
+	appOnly := newConfigured(t, Config{RPID: "example.com", Origins: []string{app}}, s, c)
+	if appOnly.key(handle) == forward.key(handle) {
+		t.Fatal("different origin sets share keys")
+	}
+	challenge, h := beginRegistration(t, forward, "alice")
+	subject, err := appOnly.FinishRegistration(t.Context(), h, webauthntest.New(t).Registration(t, challenge, app, "example.com", present))
+	wantFailure(t, subject, err, ErrInvalid)
+
+	appHost, err := New(app, "Test", s, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if appOnly.key(handle) == appHost.key(handle) {
+		t.Fatal("RP ID namespace collides with the origin namespace")
 	}
 }

@@ -8,14 +8,16 @@ import (
 	"time"
 )
 
-// Key is a digest that binds the origin and a secret browser handle.
+// Key is a digest that binds the verifier's origins and RP ID and a secret
+// browser handle.
 // It is safe to use as a storage key.
 type Key [32]byte
 
 // CeremonyStore holds pending ceremonies. Operations on a key must be atomic,
 // including across processes. Arrange physical cleanup of expired records.
 // Return backend failures as errors distinct from ErrInvalid. Scope it to one
-// origin.
+// Verifier configuration. Keys of differently configured verifiers never
+// collide, so they may share one store.
 //
 // A record authorizes its subject: protect the store's integrity like the
 // credential Store and keep records confidential, out of logs and inaccessible

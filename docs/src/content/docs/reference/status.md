@@ -29,7 +29,7 @@ Run them with `go test -race ./...`.
 | `password`, `session` | Unit tests, and the HTTPS sample driven through its handler with TLS, a cookie jar and a controlled clock. For `session`, the `Set-Cookie` attributes of each cookie configuration (`Domain`, `SameSite`, `Partitioned`, `AllowHTTP`) with their rejected combinations, the parsing of the `Authorization` header by `Bearer`, a store shared by `Manager` and `Bearer`, and the bearer sample over HTTPS |
 | `totp` | The RFC 6238 test vectors, the acceptance window, replay, secret generation, the `otpauth://` URI, enrollment confirmation and the HTTPS sample |
 | `recovery` | Code generation, normalization of typed codes, the fixed digests, single use and store errors |
-| `webauthn` | Registration, verification and passkey sign-in with a software authenticator, and the HTTPS sample's handler |
+| `webauthn` | Registration, verification and passkey sign-in with a software authenticator, several origins under one RP ID, `http://localhost` with `AllowHTTP`, and the sample's handler over HTTPS and plain HTTP |
 | `oidc` | The whole flow against a local signed test issuer, including each accepted signature algorithm, and with `AllowHTTP` against an http issuer, also in the sample with `-http` |
 | `mcpoauth` | Authorization, code exchange, refresh, reuse detection and revocation, client ID metadata documents against a local TLS server, dynamic client registration, both store contracts and the HTTPS sample |
 

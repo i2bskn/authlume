@@ -1,6 +1,6 @@
 ---
 title: Deployments
-description: Configure sessions and OpenID Connect for where the pages, the API and the clients run, and what each looser option gives up.
+description: Configure sessions, OpenID Connect and WebAuthn for where the pages, the API and the clients run, and what each looser option gives up.
 ---
 
 The defaults fit an application whose pages and API share one HTTPS host: the session ID travels in a host-only `__Host-` cookie with `SameSite=Lax`. Other layouts need a looser setting. Each one is an explicit option, and [the table at the end](#what-each-option-gives-up) lists what it gives up and what the application does instead.
@@ -12,7 +12,7 @@ The defaults fit an application whose pages and API share one HTTPS host: the se
 | A web server on another host that also reads the session | `session.Config{Domain: ...}` | [3](#3-a-web-server-on-another-host-that-also-reads-the-session) |
 | A frontend on a different registrable domain | `SameSite: http.SameSiteNoneMode` with `Partitioned`, or `session.Bearer` | [4](#4-a-frontend-on-a-different-registrable-domain) |
 | Mobile apps, CLIs and server-to-server | `session.Bearer` | [5](#5-mobile-apps-clis-and-server-to-server) |
-| Local development over HTTP | `AllowHTTP` in `session` and `oidc` | [6](#6-local-development-over-http) |
+| Local development over HTTP | `AllowHTTP` in `session`, `oidc` and `webauthn` | [6](#6-local-development-over-http) |
 
 A site is a registrable domain, such as `example.com`, together with the scheme. `app.example.com` and `api.example.com` are different hosts of the same site. `app.example.net` is on a different site.
 
@@ -175,20 +175,26 @@ client, err := oidc.New(ctx, oidc.Config{
 	RedirectURL:  "http://127.0.0.1:8080/callback",
 	AllowHTTP:    true,
 }, oidc.NewMemoryStore())
+keys, err := webauthn.NewWithConfig(webauthn.Config{
+	Origins:     []string{"http://localhost:3000"},
+	DisplayName: "Example App",
+	AllowHTTP:   true,
+}, credentials, ceremonies)
 ```
 
 - **`session`.** The cookie is issued without `Secure` and named `authlume` by default. A custom name must not start with `__`. `SameSite=None` and `Partitioned` require `Secure`, so `New` rejects them together with `AllowHTTP`.
 - **`oidc`.** `Issuer` and `RedirectURL` may use `http`. The provider's authorization, token and JWKS endpoints may use `http` only when `Issuer` does, so a discovery document cannot downgrade an https provider. The login cookie follows the scheme of `RedirectURL`: for an `http` callback it is issued without `Secure` and named `authlume-oidc-<hash>`. For an `https` callback it keeps the `__Host-` name and `Secure`, even with an `http` issuer.
+- **`webauthn`.** An origin may use `http` only when its host is `localhost`, on any port. An IP address cannot be an RP ID, and browsers differ in how they treat subdomains of `localhost`, so `http://127.0.0.1` and `http://app.localhost` are rejected. Open the page as `http://localhost`.
 - **`Bearer`** has no setting for the scheme and does not look at it.
 
-The [OpenID Connect example](https://github.com/i2bskn/authlume/tree/main/examples/oidc) runs this way with `-http`. `AllowHTTP` has no effect on `webauthn`, which [needs HTTPS](#webauthn).
+The [OpenID Connect example](https://github.com/i2bskn/authlume/tree/main/examples/oidc) runs this way with `-http`. `AllowHTTP` in `webauthn` accepts only the name `localhost`. See [WebAuthn](#webauthn).
 
 ## WebAuthn
 
-- **One origin.** `webauthn.New` takes the HTTPS origin of the page that runs the ceremony, and uses its hostname as the RP ID. Finish requires the browser's origin to match it exactly. When the frontend calls `navigator.credentials` on `app.example.net` and the API verifies, pass `https://app.example.net`, not the API's origin.
-- **HTTPS, also in development.** `AllowHTTP` does not apply. `https://localhost` works with a locally trusted certificate.
+- **The origins of the pages.** `webauthn.New` takes one HTTPS origin and uses its hostname as the RP ID. For several origins, pass `Origins` and `RPID` to `webauthn.NewWithConfig`. Finish requires the browser's origin to match one of them exactly. Pass the origin of the page that runs the ceremony: when the frontend calls `navigator.credentials` on `app.example.net` and the API verifies, pass `https://app.example.net`, not the API's origin.
+- **HTTPS, or `http://localhost` in development.** With `AllowHTTP`, `webauthn.NewWithConfig` accepts `http://localhost` on any port. An IP address such as `127.0.0.1` and a name such as `app.localhost` are rejected. Otherwise `https://localhost` works with a locally trusted certificate.
 - **The ceremony handle in option A of layout 4.** When WebAuthn runs through a cross-site `fetch` and the handle is kept in a cookie, that cookie also needs `SameSite=None` and `Secure`, with `Partitioned`, to reach the API. Alternatively, return the handle in the response body and require it at Finish.
-- **No passkeys across origins.** Sharing passkeys between several origins, such as a web app and an administration screen on different hosts, is not supported.
+- **Passkeys across hosts of one registrable domain.** A web app on `app.example.com` and an administration screen on `admin.example.com` share passkeys when both are in `Origins` and `RPID` is the parent domain, `example.com`. Hosts on different registrable domains cannot share passkeys. Related Origin Requests are not supported.
 
 ## SameSite and cookie names
 
@@ -209,5 +215,7 @@ The [OpenID Connect example](https://github.com/i2bskn/authlume/tree/main/exampl
 | `Partitioned` | One cookie across top-level sites. Each top-level site has its own cookie. | Expect a different session, or none, when the API is used from another frontend site. |
 | `session.Bearer` | The `HttpOnly` protection. In a browser, JavaScript can read the token. | Keep it in the Keychain or the Keystore on mobile, in the operating system's credential store or a file readable only by the user for a CLI, and in memory in a browser, not in `localStorage`. Keep the `Authorization` header out of logs. |
 | `AllowHTTP` in `session` and `oidc` | The confidentiality of the connection. | Use it only on a loopback address or inside a private network whose transport is already protected. |
+| `RPID` set to a parent domain | Every host under it can start ceremonies for this RP ID. Such a host can read the user handle (the subject) from a passkey sign-in response, and can create credentials for the same RP ID that join the user's list of passkeys. Many passkey providers replace an existing discoverable credential with a new one for the same RP ID and user handle, so that host can overwrite the user's real passkey with the user handle it read and make it unusable. The response's client data carries that host's signed origin, so Finish rejects it and it cannot sign in to the real application. | Do not use a domain as the RP ID when it has subdomains where users can publish content or hosts that you do not trust. |
+| `AllowHTTP` in `webauthn` | The confidentiality of the connection to other processes on the same machine. `http` is allowed only for `localhost`, so the traffic stays on the loopback interface and never leaves the machine. | Keep it out of production configuration. |
 
 `New` does not check whether `Domain` is a public suffix, such as `co.uk` or `github.io`. Browsers reject a cookie whose `Domain` is a public suffix, so sign-in then fails in the browser.

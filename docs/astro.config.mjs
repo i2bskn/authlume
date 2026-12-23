@@ -76,6 +76,7 @@ export default defineConfig({
           items: [
             "guides/password",
             "guides/sessions",
+            "guides/deployments",
             "guides/totp",
             "guides/recovery",
             "guides/webauthn",

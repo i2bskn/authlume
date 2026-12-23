@@ -85,7 +85,7 @@ The code must be exactly six ASCII digits, including any leading zero. Remove a 
 
 Limit attempts per account across logins: a six-digit code has only a million values. If issuing the session fails after a successful `Verify`, the code is already consumed, so start a fresh login with a newer code.
 
-For a login that spans several requests, keep the verified subject and its purpose in an expiring, single-use, server-side transaction bound to the browser. Do not trust a subject that the browser sends back.
+For a login that spans several requests, keep the verified subject and its purpose in an expiring, single-use, server-side transaction bound to the client. Do not trust a subject that the client sends back.
 
 ## Implement the store
 

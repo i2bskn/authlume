@@ -51,7 +51,7 @@ default:
 
 Limit attempts per account across logins, together with the attempts on the second factor it replaces. If issuing the session fails after a successful `Verify`, the code is already consumed and the user needs another one.
 
-As with the other second factors, keep the verified subject in a server-side login transaction and do not trust a subject that the browser sends back.
+As with the other second factors, keep the verified subject in a server-side login transaction bound to the client, and do not trust a subject that the client sends back.
 
 ## Code format
 

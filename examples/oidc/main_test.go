@@ -390,3 +390,174 @@ func TestStartBudget(t *testing.T) {
 		t.Fatal("missing start-limit response")
 	}
 }
+
+func TestDeployment(t *testing.T) {
+	for _, tc := range []struct {
+		plainHTTP bool
+		want      deployment
+	}{
+		{false, deployment{addr: "127.0.0.1:8443", redirectURL: "https://127.0.0.1:8443/callback",
+			session: session.Config{CookieName: "__Host-authlume-oidc-demo-session"}}},
+		{true, deployment{addr: "127.0.0.1:8080", redirectURL: "http://127.0.0.1:8080/callback", allowHTTP: true,
+			session: session.Config{AllowHTTP: true, CookieName: "authlume-demo-session"}}},
+	} {
+		got := newDeployment(tc.plainHTTP)
+		if got.addr != tc.want.addr || got.redirectURL != tc.want.redirectURL || got.allowHTTP != tc.want.allowHTTP ||
+			got.session.AllowHTTP != tc.want.session.AllowHTTP || got.session.CookieName != tc.want.session.CookieName {
+			t.Fatalf("newDeployment(%v) = %+v, want %+v", tc.plainHTTP, got, tc.want)
+		}
+		if tc.plainHTTP && strings.HasPrefix(got.session.CookieName, "authlume-oidc-") {
+			t.Fatal("the session cookie must not share the login cookie's prefix")
+		}
+		if _, err := session.New(session.NewMemoryStore(), got.session); err != nil {
+			t.Fatalf("session config for -http=%v: %v", tc.plainHTTP, err)
+		}
+	}
+}
+
+// TestHTTPLogin drives the form, callback and protected handler over plain
+// HTTP, with an http issuer and the -http settings. The cookie jar keeps no
+// Secure cookie for an http URL, so the flow succeeds only when neither the
+// login cookie nor the session cookie is Secure.
+func TestHTTPLogin(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: key}, (&jose.SignerOptions{}).WithHeader("kid", "first"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := newDeployment(true)
+
+	appMux := http.NewServeMux()
+	app := httptest.NewServer(appMux)
+	defer app.Close()
+	callback := app.URL + "/callback"
+	pending := make(chan authorization, 1)
+	idpMux := http.NewServeMux()
+	idp := httptest.NewServer(idpMux)
+	defer idp.Close()
+	// A separate host name keeps the app's cookies away from the issuer.
+	issuer := strings.Replace(idp.URL, "127.0.0.1", "id.example.com", 1)
+	if !strings.HasPrefix(issuer, "http://") {
+		t.Fatal("the issuer must use plain HTTP")
+	}
+	idpMux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"issuer": issuer, "authorization_endpoint": issuer + "/authorize",
+			"token_endpoint": issuer + "/token", "jwks_uri": issuer + "/keys", "id_token_signing_alg_values_supported": []string{"RS256"}})
+	})
+	idpMux.HandleFunc("GET /keys", func(w http.ResponseWriter, _ *http.Request) {
+		json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &key.PublicKey, KeyID: "first", Use: "sig", Algorithm: "RS256"}}})
+	})
+	idpMux.HandleFunc("GET /authorize", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("redirect_uri") != callback || q.Get("client_id") != "app" || len(r.Cookies()) != 0 {
+			t.Error("unexpected authorization request")
+			http.Error(w, "invalid request", 400)
+			return
+		}
+		pending <- authorization{q.Get("code_challenge"), q.Get("nonce")}
+		http.Redirect(w, r, callback+"?"+url.Values{"code": {"test-code"}, "state": {q.Get("state")}}.Encode(), http.StatusFound)
+	})
+	idpMux.HandleFunc("POST /token", func(w http.ResponseWriter, r *http.Request) {
+		var auth authorization
+		select {
+		case auth = <-pending:
+		default:
+			http.Error(w, "no pending code", 400)
+			return
+		}
+		client, secret, ok := r.BasicAuth()
+		if !ok || client != "app" || secret != "test-secret" || r.PostFormValue("code") != "test-code" ||
+			oauth2.S256ChallengeFromVerifier(r.PostFormValue("code_verifier")) != auth.challenge {
+			t.Error("unexpected token request")
+			http.Error(w, "invalid request", 400)
+			return
+		}
+		now := time.Now()
+		payload, err := json.Marshal(map[string]any{"iss": issuer, "sub": "approved", "aud": "app", "azp": "app",
+			"exp": now.Add(time.Hour).Unix(), "iat": now.Unix(), "nonce": auth.nonce})
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		sig, err := signer.Sign(payload)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		token, err := sig.CompactSerialize()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"access_token": "fixture", "token_type": "Bearer", "id_token": token})
+	})
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	defer transport.CloseIdleConnections()
+	transport.Proxy = nil
+	dialer := new(net.Dialer)
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if strings.HasPrefix(addr, "id.example.com:") {
+			addr = idp.Listener.Addr().String()
+		}
+		return dialer.DialContext(ctx, network, addr)
+	}
+	client, err := oidc.New(t.Context(), oidc.Config{Issuer: issuer, ClientID: "app", ClientSecret: "test-secret",
+		RedirectURL: callback, Transport: transport, AllowHTTP: d.allowHTTP}, oidc.NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions, err := session.New(session.NewMemoryStore(), d.session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appMux.Handle("/", routes(client, sessions, accountPolicy{
+		external: oidc.ExternalID{Issuer: issuer, Subject: "approved"}, local: "local-account-7",
+	}))
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var loginCookie bool
+	browser := &http.Client{Transport: transport, Jar: jar, Timeout: 5 * time.Second, CheckRedirect: func(r *http.Request, via []*http.Request) error {
+		if len(via) > 5 {
+			return http.ErrUseLastResponse
+		}
+		if strings.HasPrefix(r.URL.String(), callback+"?") {
+			for _, cookie := range jar.Cookies(r.URL) {
+				if strings.HasPrefix(cookie.Name, "authlume-oidc-") {
+					loginCookie = true
+				}
+			}
+		}
+		return nil
+	}}
+	resp, err := browser.PostForm(app.URL+"/login", url.Values{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || resp.Request.URL.Path != "/account" || string(body) != "local-account-7\n" {
+		t.Fatalf("flow status %d, path %s, body %q", resp.StatusCode, resp.Request.URL.Path, body)
+	}
+	if !loginCookie {
+		t.Fatal("the browser did not keep the http login cookie")
+	}
+	appURL, err := url.Parse(app.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, cookie := range jar.Cookies(appURL) {
+		names = append(names, cookie.Name)
+	}
+	if len(names) != 1 || names[0] != "authlume-demo-session" {
+		t.Fatalf("cookies after sign-in: %v", names)
+	}
+}

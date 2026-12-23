@@ -1,4 +1,5 @@
-// Command oidc runs a loopback HTTPS relying party with one preauthorized link.
+// Command oidc runs a loopback relying party with one preauthorized link, over
+// HTTPS or, with -http, over plain HTTP for local development.
 package main
 
 import (
@@ -151,30 +152,64 @@ func routes(client *oidc.Client, sessions *session.Manager, policy accountPolicy
 	return http.NewCrossOriginProtection().Handler(mux)
 }
 
+// deployment holds the settings that the -http flag changes.
+type deployment struct {
+	addr        string
+	redirectURL string
+	allowHTTP   bool
+	session     session.Config
+}
+
+// newDeployment returns the HTTPS settings, or with plainHTTP the settings
+// for a provider and browser on this machine without TLS. The plain HTTP
+// session cookie name does not start with authlume-oidc-, the prefix of the
+// login cookie for an http RedirectURL.
+func newDeployment(plainHTTP bool) deployment {
+	if plainHTTP {
+		return deployment{
+			addr: "127.0.0.1:8080", redirectURL: "http://127.0.0.1:8080/callback", allowHTTP: true,
+			session: session.Config{AllowHTTP: true, CookieName: "authlume-demo-session"},
+		}
+	}
+	return deployment{
+		addr: "127.0.0.1:8443", redirectURL: "https://127.0.0.1:8443/callback",
+		session: session.Config{CookieName: "__Host-authlume-oidc-demo-session"},
+	}
+}
+
 func main() {
 	cert := flag.String("cert", "", "TLS certificate for 127.0.0.1")
 	key := flag.String("key", "", "TLS private key")
+	plainHTTP := flag.Bool("http", false, "serve http://127.0.0.1:8080 without TLS and accept an http issuer")
 	requireMFA := flag.Bool("require-mfa", true, "require recent provider MFA or additional authentication")
 	flag.Parse()
+	d := newDeployment(*plainHTTP)
 	cfg := oidc.Config{
 		Issuer: os.Getenv("OIDC_ISSUER"), ClientID: os.Getenv("OIDC_CLIENT_ID"),
-		ClientSecret: os.Getenv("OIDC_CLIENT_SECRET"), RedirectURL: "https://127.0.0.1:8443/callback",
+		ClientSecret: os.Getenv("OIDC_CLIENT_SECRET"), RedirectURL: d.redirectURL, AllowHTTP: d.allowHTTP,
 	}
 	policy := accountPolicy{
 		external: oidc.ExternalID{Issuer: cfg.Issuer, Subject: os.Getenv("OIDC_SUBJECT")},
 		local:    os.Getenv("LOCAL_ACCOUNT"), requireMFA: *requireMFA, acceptedACR: os.Getenv("OIDC_ACCEPTED_ACR"),
 	}
-	if *cert == "" || *key == "" || policy.local == "" || policy.external.Subject == "" {
+	if *plainHTTP {
+		if policy.local == "" || policy.external.Subject == "" {
+			log.Fatal("configure LOCAL_ACCOUNT and OIDC_SUBJECT")
+		}
+	} else if *cert == "" || *key == "" || policy.local == "" || policy.external.Subject == "" {
 		log.Fatal("configure -cert, -key, LOCAL_ACCOUNT and OIDC_SUBJECT")
 	}
 	client, err := oidc.New(context.Background(), cfg, oidc.NewMemoryStore())
 	if err != nil {
 		log.Fatal(err)
 	}
-	sessions, err := session.New(session.NewMemoryStore(), session.Config{CookieName: "__Host-authlume-oidc-demo-session"})
+	sessions, err := session.New(session.NewMemoryStore(), d.session)
 	if err != nil {
 		log.Fatal(err)
 	}
-	srv := &http.Server{Addr: "127.0.0.1:8443", Handler: routes(client, sessions, policy), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute}
+	srv := &http.Server{Addr: d.addr, Handler: routes(client, sessions, policy), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute}
+	if *plainHTTP {
+		log.Fatal(srv.ListenAndServe())
+	}
 	log.Fatal(srv.ListenAndServeTLS(*cert, *key))
 }

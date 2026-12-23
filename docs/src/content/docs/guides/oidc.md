@@ -7,7 +7,7 @@ The `oidc` package signs a browser in with one configured OpenID Connect issuer,
 
 ## Provider requirements
 
-- Discovery, on a separate trusted HTTPS host
+- Discovery, on a separate trusted HTTPS host, or over plain HTTP with [`AllowHTTP`](#plain-http)
 - The authorization code flow with S256 PKCE
 - A confidential client that authenticates with `client_secret_basic`
 - ID tokens with one audience, the registered client ID, and integer Unix timestamps
@@ -29,13 +29,19 @@ if err != nil {
 }
 ```
 
-Construct one client per issuer and registration, and reuse it across requests. Register a distinct callback URL for each issuer. `RedirectURL` is a dedicated HTTPS URL without a query string.
+Construct one client per issuer and registration, and reuse it across requests. Register a distinct callback URL for each issuer. `RedirectURL` is a dedicated HTTPS URL without a query string, or an http one with [`AllowHTTP`](#plain-http).
 
 `oidc.NewMemoryStore` serves one process. Several instances need a shared `oidc.Store` whose `Take` consumes a pending login exactly once, keeps its records confidential and cleans up expired ones.
 
+### Plain HTTP
+
+By default `Issuer`, `RedirectURL` and the provider's authorization, token and JWKS endpoints must be HTTPS URLs, so a mistyped scheme fails in `New`. Set `AllowHTTP: true` to accept `http` for `Issuer` and `RedirectURL` as well, for a provider or an application that is reached without TLS: on a loopback address, or inside a private network whose transport is already protected. The package does not look at the host, so the application decides where plain HTTP is acceptable.
+
+The endpoints from discovery may use `http` only when `Issuer` does. With an https issuer they must stay HTTPS, so a discovery document cannot make the client send its secret and the authorization code in the clear. Every other rule for these URLs is unchanged. Over plain HTTP the client secret, the authorization code and the ID token travel unencrypted. [Deployments](/authlume/guides/deployments/#6-local-development-over-http) shows the matching session configuration.
+
 ## Start and complete a login
 
-Mount `Begin` on a CSRF-protected HTTPS POST route and `Complete` at the registered GET callback. Protect the start route even before a session exists.
+Mount `Begin` on a CSRF-protected POST route on the same scheme and host as `RedirectURL`, and `Complete` at the registered GET callback. Protect the start route even before a session exists.
 
 ```go
 mux.HandleFunc("POST /login/oidc", func(w http.ResponseWriter, r *http.Request) {
@@ -59,6 +65,12 @@ mux.HandleFunc("GET /callback", func(w http.ResponseWriter, r *http.Request) {
 ```
 
 Keep callback URLs, codes, cookies, ID tokens and transaction secrets out of logs, and redirect promptly after success.
+
+### The login cookie
+
+`Begin` binds the pending login to the browser with a cookie. `Complete` reads it, and clears it once the pending login is consumed. It is named `__Host-authlume-oidc-<hash>` and carries `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/` and a ten-minute `Max-Age`. With an `http` `RedirectURL` it is named `authlume-oidc-<hash>` and has no `Secure`. Its `Domain` and `SameSite` cannot be changed.
+
+The cookie is host-only, so `Begin` has to run on the host of `RedirectURL`. The provider returns the browser to the callback with a top-level navigation, so the `Lax` cookie is sent even when the sign-in started from a frontend on another site. The session that the callback then issues is not always usable from such a frontend: see [layout 4 in Deployments](/authlume/guides/deployments/#4-a-frontend-on-a-different-registrable-domain).
 
 ## Link the identity to an account
 
@@ -178,10 +190,10 @@ An ID token signed with an algorithm that is not listed is rejected, including R
 - An unmatched or failed lookup keeps the browser's cookie, so that another pending login can still finish.
 - The token's `nbf` is enforced to the second. Keep the server clock synchronized.
 - Limit login starts per client and overall.
-- Keep mutually untrusted applications on separate hosts.
+- Keep mutually untrusted applications on separate hosts. When the session cookie has a `Domain`, every host under it receives the session, so keep untrusted applications outside that domain.
 
 ## Try the example
 
-The [OpenID Connect login example](https://github.com/i2bskn/authlume/tree/main/examples/oidc) runs the flow over HTTPS on a loopback address against a provider you register it with. Its README shows how to start it.
+The [OpenID Connect login example](https://github.com/i2bskn/authlume/tree/main/examples/oidc) runs the flow over HTTPS on a loopback address against a provider you register it with, or over plain HTTP with `-http`. Its README shows how to start it.
 
 `go test -race ./oidc ./examples/oidc` drives the same flow against a local signed test issuer.

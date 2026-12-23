@@ -250,7 +250,10 @@ func (v *Verifier) take(ctx context.Context, handle, purpose string) (ceremonyRe
 // BeginRegistration requires a freshly authorized enrollment for subject, a
 // stable opaque handle of 1–64 bytes. name is a human-readable account label.
 // It returns the browser options as JSON and a secret handle for the pending
-// ceremony. Keep the handle in a Secure, HttpOnly, SameSite and host-only cookie.
+// ceremony. Return the handle only to the client that started the ceremony
+// and require it at Finish: in a Secure, HttpOnly, SameSite, host-only cookie,
+// or in the response body for a page that keeps no cookie for this host, such
+// as a frontend that calls the API with a bearer token.
 func (v *Verifier) BeginRegistration(ctx context.Context, subject, name string) (options json.RawMessage, handle string, err error) {
 	if name == "" {
 		return nil, "", ErrInvalid
@@ -344,7 +347,10 @@ func (v *Verifier) finishRegistration(ctx context.Context, handle string, respon
 // BeginVerification starts an assertion restricted to the verified first-factor
 // subject's active credentials. An account with no credentials cannot proceed.
 // It returns the browser options as JSON and a secret handle for the pending
-// ceremony. Keep the handle in a Secure, HttpOnly, SameSite and host-only cookie.
+// ceremony. Return the handle only to the client that started the ceremony
+// and require it at Finish: in a Secure, HttpOnly, SameSite, host-only cookie,
+// or in the response body for a page that keeps no cookie for this host, such
+// as a frontend that calls the API with a bearer token.
 func (v *Verifier) BeginVerification(ctx context.Context, subject string) (options json.RawMessage, handle string, err error) {
 	a, err := v.load(ctx, subject, "", false)
 	if err != nil {
@@ -396,8 +402,10 @@ func (v *Verifier) FinishVerification(ctx context.Context, handle string, respon
 // BeginPasskeyLogin starts a sign-in that names no subject: the browser offers
 // the user's discoverable credentials and the assertion must include user
 // verification. It returns the browser options as JSON and a secret handle for
-// the pending ceremony. Keep the handle in a Secure, HttpOnly, SameSite and
-// host-only cookie.
+// the pending ceremony. Return the handle only to the client that started
+// the ceremony and require it at Finish: in a Secure, HttpOnly, SameSite,
+// host-only cookie, or in the response body for a page that keeps no cookie
+// for this host, such as a frontend that calls the API with a bearer token.
 //
 // Anyone can reach this entry point before authenticating, so limit it per
 // client and also cap unauthenticated begins overall. Ceremonies live for five

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -442,5 +443,272 @@ func TestAllowHTTPCookieName(t *testing.T) {
 	m := manager(t, NewMemoryStore(), Config{AllowHTTP: true, CookieName: longest})
 	if c := issue(t, m, request()); len(c.Name)+len(c.Value) != 4096 {
 		t.Fatal("failed to issue the longest supported cookie name")
+	}
+}
+
+// The Set-Cookie lines of the default configurations, as recorded before
+// Domain, SameSite and Partitioned existed. Only the value and date vary.
+func TestDefaultSetCookieUnchanged(t *testing.T) {
+	const (
+		value   = `[A-Za-z0-9_-]{43}`
+		date    = `[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT`
+		cleared = `Expires=Thu, 01 Jan 1970 00:00:01 GMT; Max-Age=0`
+	)
+	for _, tc := range []struct {
+		label         string
+		cfg           Config
+		issued, clear string
+	}{
+		{"default", Config{},
+			`^__Host-authlume=` + value + `; Path=/; Expires=` + date + `; HttpOnly; Secure; SameSite=Lax$`,
+			`^__Host-authlume=; Path=/; ` + cleared + `; HttpOnly; Secure; SameSite=Lax$`},
+		{"AllowHTTP", Config{AllowHTTP: true},
+			`^authlume=` + value + `; Path=/; Expires=` + date + `; HttpOnly; SameSite=Lax$`,
+			`^authlume=; Path=/; ` + cleared + `; HttpOnly; SameSite=Lax$`},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			m := manager(t, NewMemoryStore(), tc.cfg)
+			check := func(w *httptest.ResponseRecorder, pattern string) {
+				t.Helper()
+				lines := w.Header().Values("Set-Cookie")
+				if len(lines) != 1 || !regexp.MustCompile(pattern).MatchString(lines[0]) {
+					t.Fatalf("Set-Cookie %q, want %s", lines, pattern)
+				}
+			}
+			w := httptest.NewRecorder()
+			if err := m.Issue(w, request(), "user"); err != nil {
+				t.Fatal(err)
+			}
+			check(w, tc.issued)
+			c := w.Result().Cookies()[0]
+			w = httptest.NewRecorder()
+			if err := m.Logout(w, request(c)); err != nil {
+				t.Fatal(err)
+			}
+			check(w, tc.clear)
+			w = httptest.NewRecorder()
+			if err := m.ResetInvalidCookie(w, request(&http.Cookie{Name: c.Name, Value: "incomplete"})); err != nil {
+				t.Fatal(err)
+			}
+			check(w, tc.clear)
+		})
+	}
+}
+
+// clearedCookies runs Logout and ResetInvalidCookie for c and returns the two
+// cookies they set.
+func clearedCookies(t *testing.T, m *Manager, c *http.Cookie) []*http.Cookie {
+	t.Helper()
+	var cleared []*http.Cookie
+	w := httptest.NewRecorder()
+	if err := m.Logout(w, request(c)); err != nil {
+		t.Fatal(err)
+	}
+	cleared = append(cleared, w.Result().Cookies()...)
+	w = httptest.NewRecorder()
+	if err := m.ResetInvalidCookie(w, request(&http.Cookie{Name: c.Name, Value: "incomplete"})); err != nil {
+		t.Fatal(err)
+	}
+	cleared = append(cleared, w.Result().Cookies()...)
+	if len(cleared) != 2 {
+		t.Fatalf("got %d cleared cookies, want two", len(cleared))
+	}
+	for _, e := range cleared {
+		if e.Name != c.Name || e.Value != "" || e.MaxAge >= 0 || e.Path != "/" || !e.HttpOnly {
+			t.Fatalf("incorrect cleared cookie %+v", e)
+		}
+	}
+	return cleared
+}
+
+func issueLine(t *testing.T, m *Manager) (*http.Cookie, string) {
+	t.Helper()
+	w := httptest.NewRecorder()
+	if err := m.Issue(w, request(), "user"); err != nil {
+		t.Fatal(err)
+	}
+	return w.Result().Cookies()[0], w.Header().Get("Set-Cookie")
+}
+
+func TestDomainCookie(t *testing.T) {
+	if SecureCookieName != "__Secure-authlume" {
+		t.Fatalf("default name %q", SecureCookieName)
+	}
+	m := manager(t, NewMemoryStore(), Config{Domain: "Example.com"})
+	c, line := issueLine(t, m)
+	if c.Name != SecureCookieName || c.Domain != "example.com" || !c.Secure || !c.HttpOnly || c.Path != "/" ||
+		c.SameSite != http.SameSiteLaxMode || !strings.Contains(line, "; Domain=example.com;") {
+		t.Fatalf("unexpected cookie %q", line)
+	}
+	for _, e := range clearedCookies(t, m, c) {
+		if e.Domain != "example.com" || !e.Secure || e.SameSite != http.SameSiteLaxMode {
+			t.Fatalf("cleared cookie without the same attributes: %+v", e)
+		}
+	}
+}
+
+func TestDomainCookieName(t *testing.T) {
+	m := manager(t, NewMemoryStore(), Config{Domain: "example.com", CookieName: "__Secure-app"})
+	if c, _ := issueLine(t, m); c.Name != "__Secure-app" || c.Domain != "example.com" {
+		t.Fatalf("issued %+v", c)
+	}
+	for _, name := range []string{"__Host-app", "app", "__Secure-", "__secure-app"} {
+		if _, err := New(NewMemoryStore(), Config{Domain: "example.com", CookieName: name}); err == nil || err.Error() != "session: invalid cookie name" {
+			t.Fatalf("name %q: %v", name, err)
+		}
+	}
+}
+
+func TestDomainWithAllowHTTP(t *testing.T) {
+	m := manager(t, NewMemoryStore(), Config{Domain: "example.com", AllowHTTP: true})
+	c, line := issueLine(t, m)
+	if c.Name != HTTPCookieName || c.Secure || c.Domain != "example.com" || strings.Contains(line, "Secure") {
+		t.Fatalf("unexpected cookie %q", line)
+	}
+	for _, e := range clearedCookies(t, m, c) {
+		if e.Domain != "example.com" || e.Secure {
+			t.Fatalf("cleared cookie without the same attributes: %+v", e)
+		}
+	}
+	if _, err := New(NewMemoryStore(), Config{Domain: "example.com", AllowHTTP: true, CookieName: "__Secure-app"}); err == nil || err.Error() != "session: invalid cookie name" {
+		t.Fatalf("accepted __Secure- name without Secure: %v", err)
+	}
+}
+
+func TestInvalidDomain(t *testing.T) {
+	for _, domain := range []string{".example.com", "example.com.", "localhost", "127.0.0.1", "[::1]", "::1", "exa mple.com", "example..com"} {
+		if _, err := New(NewMemoryStore(), Config{Domain: domain}); err == nil || err.Error() != "session: invalid cookie domain" {
+			t.Errorf("domain %q: %v", domain, err)
+		}
+	}
+}
+
+func TestDomainCookieLifecycle(t *testing.T) {
+	m := manager(t, NewMemoryStore(), Config{Domain: "example.com"})
+	first := issue(t, m, request())
+	if _, err := m.Read(request(first)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Touch(request(first)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.RequireFresh(request(first), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	second := issue(t, m, request(first))
+	if _, err := m.Read(request(first)); !errors.Is(err, ErrInvalid) {
+		t.Fatal("old session survived rotation")
+	}
+	if second.Domain != "example.com" {
+		t.Fatalf("rotated cookie %+v", second)
+	}
+	w := httptest.NewRecorder()
+	if err := m.Logout(w, request(second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Read(request(second)); !errors.Is(err, ErrInvalid) {
+		t.Fatal("logged-out session still active")
+	}
+}
+
+func TestConfigErrors(t *testing.T) {
+	store := NewMemoryStore()
+	for _, tc := range []struct {
+		label string
+		store Store
+		cfg   Config
+		want  string
+	}{
+		{"nil store", nil, Config{}, "session: store is required"},
+		{"name", store, Config{CookieName: "app"}, "session: invalid cookie name"},
+		{"domain", store, Config{Domain: "localhost"}, "session: invalid cookie domain"},
+		{"SameSite", store, Config{SameSite: http.SameSiteDefaultMode}, "session: invalid SameSite mode"},
+		{"SameSite None over HTTP", store, Config{SameSite: http.SameSiteNoneMode, AllowHTTP: true}, "session: SameSite=None requires Secure"},
+		{"Partitioned over HTTP", store, Config{Partitioned: true, AllowHTTP: true}, "session: Partitioned requires Secure"},
+		{"lifetime", store, Config{Idle: 2, Absolute: 1}, "session: require 0 < idle <= absolute lifetime"},
+		// The checks run in a fixed order.
+		{"nil store and name", nil, Config{CookieName: "app"}, "session: store is required"},
+		{"name and lifetime", store, Config{CookieName: "app", Idle: 2, Absolute: 1}, "session: invalid cookie name"},
+		{"name and domain", store, Config{CookieName: "app", Domain: "localhost"}, "session: invalid cookie name"},
+		{"domain and SameSite", store, Config{Domain: "localhost", SameSite: 99}, "session: invalid cookie domain"},
+		{"SameSite and Partitioned", store, Config{SameSite: 99, Partitioned: true, AllowHTTP: true}, "session: invalid SameSite mode"},
+		{"Partitioned and lifetime", store, Config{Partitioned: true, AllowHTTP: true, Idle: 2, Absolute: 1}, "session: Partitioned requires Secure"},
+	} {
+		if _, err := New(tc.store, tc.cfg); err == nil || err.Error() != tc.want {
+			t.Errorf("%s: got %v, want %q", tc.label, err, tc.want)
+		}
+	}
+}
+
+func TestSameSite(t *testing.T) {
+	for _, tc := range []struct {
+		mode http.SameSite
+		want http.SameSite
+		attr string
+	}{
+		{0, http.SameSiteLaxMode, "SameSite=Lax"},
+		{http.SameSiteLaxMode, http.SameSiteLaxMode, "SameSite=Lax"},
+		{http.SameSiteStrictMode, http.SameSiteStrictMode, "SameSite=Strict"},
+		{http.SameSiteNoneMode, http.SameSiteNoneMode, "SameSite=None"},
+	} {
+		m := manager(t, NewMemoryStore(), Config{SameSite: tc.mode})
+		c, line := issueLine(t, m)
+		if c.SameSite != tc.want || !c.Secure || !strings.HasSuffix(line, "; Secure; "+tc.attr) {
+			t.Fatalf("mode %d: Set-Cookie %q", tc.mode, line)
+		}
+		if _, err := m.Read(request(c)); err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range clearedCookies(t, m, c) {
+			if e.SameSite != tc.want {
+				t.Fatalf("mode %d: cleared cookie %+v", tc.mode, e)
+			}
+		}
+	}
+	for _, mode := range []http.SameSite{http.SameSiteDefaultMode, http.SameSite(99)} {
+		if _, err := New(NewMemoryStore(), Config{SameSite: mode}); err == nil {
+			t.Fatalf("accepted SameSite %d", mode)
+		}
+	}
+	if _, err := New(NewMemoryStore(), Config{SameSite: http.SameSiteNoneMode, AllowHTTP: true}); err == nil {
+		t.Fatal("accepted SameSite None without Secure")
+	}
+	for _, mode := range []http.SameSite{http.SameSiteLaxMode, http.SameSiteStrictMode} {
+		manager(t, NewMemoryStore(), Config{SameSite: mode, AllowHTTP: true})
+	}
+}
+
+func TestPartitioned(t *testing.T) {
+	for _, tc := range []struct {
+		label string
+		cfg   Config
+	}{
+		{"host-only", Config{Partitioned: true}},
+		{"Domain and SameSite None", Config{Partitioned: true, Domain: "example.com", SameSite: http.SameSiteNoneMode}},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			m := manager(t, NewMemoryStore(), tc.cfg)
+			c, line := issueLine(t, m)
+			if !c.Partitioned || !c.Secure || !strings.Contains(line, "; Partitioned") {
+				t.Fatalf("Set-Cookie %q", line)
+			}
+			if tc.cfg.Domain == "" && (c.Name != CookieName || c.Domain != "") {
+				t.Fatalf("Set-Cookie %q", line)
+			}
+			if tc.cfg.Domain != "" && (c.Name != SecureCookieName || c.Domain != tc.cfg.Domain || c.SameSite != http.SameSiteNoneMode) {
+				t.Fatalf("Set-Cookie %q", line)
+			}
+			if _, err := m.Read(request(c)); err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range clearedCookies(t, m, c) {
+				if !e.Partitioned || e.Domain != c.Domain || e.SameSite != c.SameSite {
+					t.Fatalf("cleared cookie %+v", e)
+				}
+			}
+		})
+	}
+	if _, err := New(NewMemoryStore(), Config{Partitioned: true, AllowHTTP: true}); err == nil {
+		t.Fatal("accepted Partitioned without Secure")
 	}
 }

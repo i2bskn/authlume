@@ -11,8 +11,8 @@ This page explains why the packages behave as they do. The guides say how to use
 - **One identifier.** An opaque, nonempty subject string is the only thing the packages know about a user. Normalizing login names and mapping them to subjects is the application's job.
 - **Small store interfaces.** Each package states the atomic operations it needs and leaves the schema to the application. The in-memory stores are for one process.
 - **Fail closed.** A corrupt record, a store error, a policy error or an unrecognized policy decision fails the attempt. Backend errors are distinct from "invalid credentials", so an outage is not reported to users as a wrong password, and not treated as a logout.
-- **Defaults fit an ordinary public web application.** Stricter behavior is available as an option. Checks that make verification correct, such as signature and issuer checks, cannot be turned off.
-- **No state in the request decides security.** No header or query parameter chooses which activity counts as user action, which algorithm is used or which checks apply.
+- **Defaults are the strict choice.** Looser behavior that a deployment needs is an option, and its documentation states what it gives up. Checks that make verification correct, such as signature and issuer checks, cannot be turned off.
+- **No state in the request decides security.** No header or query parameter chooses which activity counts as user action, which algorithm is used or which checks apply. The server's code decides per route how the session ID is carried, with `Manager` or `Bearer`. A route that accepts both picks by whether the request uses the Bearer scheme, and either way the same checks apply.
 
 ## Password verification
 
@@ -53,18 +53,37 @@ After a correct password the application's policy returns `PasswordOnly` or `Req
 
 ### Session state
 
-`Issue` creates a random 32-byte ID, sends it to the browser as an unpadded base64url cookie value and stores only its SHA-256 digest as the key. A leaked store therefore does not contain usable session IDs.
+`Issue` creates a random 32-byte ID, returns it to the client as 43 characters of unpadded base64url, in a cookie or as a bearer token, and stores only its SHA-256 digest as the key. A leaked store therefore does not contain usable session IDs.
 
 The server-side state holds the subject, the authentication time, the last activity, a fixed absolute expiry and the idle lifetime.
 
 ### The cookie
 
-The cookie is host-only and named `__Host-authlume` by default, with `Path=/`, `Secure`, `HttpOnly` and `SameSite=Lax`. Its expiry is the absolute deadline rounded up to the next whole second. The server checks the precise deadline.
+By default the cookie is host-only and named `__Host-authlume`, with `Path=/`, `Secure`, `HttpOnly` and `SameSite=Lax`. Its expiry is the absolute deadline rounded up to the next whole second. The server checks the precise deadline.
 
 - **Ambiguous cookies are rejected, not guessed.** Two cookies with the session's name, or a value that is not in canonical form, return `ErrInvalid` on `Read`, `Touch`, `Issue` and `Logout` without changing the store or writing headers.
 - **Headers are written only after the store succeeded.** A failed `Issue` leaves no cookie, and a failed `Logout` does not appear to have signed the user out.
-- **A custom name must keep the `__Host-` prefix** unless `AllowHTTP` is set, so the browser enforces `Secure`, `Path=/` and the absence of a `Domain` attribute. `New` rejects any other name.
-- **`AllowHTTP` drops `Secure` and the prefix.** The cookie is named `authlume` by default and keeps `Path=/`, `HttpOnly`, `SameSite=Lax` and no `Domain` attribute, but the browser no longer enforces them. `New` rejects every name that starts with `__`: browsers reserve such names for cookie prefixes and drop a prefixed cookie that lacks `Secure`.
+- **The name's prefix makes the browser enforce the attributes.** Without `Domain` or `AllowHTTP`, a custom name must keep the `__Host-` prefix, so the browser enforces `Secure`, `Path=/` and the absence of a `Domain` attribute. `New` rejects any other name.
+- **`Domain` switches to the `__Secure-` prefix.** The browser then enforces `Secure` only. The default name is `__Secure-authlume`, a custom name must start with `__Secure-`, and a `__Host-` name is rejected because that prefix forbids `Domain`. `New` lowercases the domain and rejects a leading or trailing dot, a single label and an IP address. It does not check for a public suffix.
+- **`SameSite` is `Lax` unless set.** `Strict` and `None` are accepted, and any other value is rejected. `Partitioned` adds the attribute of that name.
+- **`AllowHTTP` drops `Secure` and the prefix.** The cookie is named `authlume` by default and keeps `Path=/` and `HttpOnly`, with `Domain` and `SameSite` as configured, but the browser no longer enforces them. `New` rejects every name that starts with `__`: browsers reserve such names for cookie prefixes and drop a prefixed cookie that lacks `Secure`. `SameSite=None` and `Partitioned` require `Secure`, so `New` rejects them with `AllowHTTP`.
+
+| `Domain` | `AllowHTTP` | Default name | A custom name |
+| --- | --- | --- | --- |
+| Empty | `false` | `__Host-authlume` | Starts with `__Host-` and is longer than it |
+| Set | `false` | `__Secure-authlume` | Starts with `__Secure-` and is longer than it |
+| Empty or set | `true` | `authlume` | Does not start with `__` |
+
+The prefixes are compared with case. Every name must be a valid cookie name and leave room for the 43-character value within 4096 bytes.
+
+### The Authorization header
+
+`Bearer` reads the session ID from the `Authorization` header with the Bearer scheme of RFC 6750. It never reads or writes cookies and writes nothing to the response.
+
+- **A request presents a bearer token** when its single `Authorization` header starts with `Bearer`, compared without case, followed by the end of the value, a space or a tab.
+- **A presented token must be well formed.** One or more spaces follow the scheme, and the rest is exactly one session ID in canonical form. Anything else, and more than one `Authorization` header, returns `ErrInvalid` without changing the store.
+- **No header, or another scheme, presents nothing.** `Read`, `Touch` and `RequireFresh` return `ErrInvalid`, `Issue` starts a session without replacing one and `Logout` succeeds without action. A browser behind HTTP Basic authentication can therefore still sign in.
+- **`Manager` and `Bearer` can share a store.** The ID format and the `Key` are the same, so each accepts the other's session IDs. The lifetimes recorded by `Issue` apply, whichever side reads the session.
 
 ### Lifetimes and activity
 
@@ -75,7 +94,7 @@ The cookie is host-only and named `__Host-authlume` by default, with `Path=/`, `
 
 ### Rotation and revocation
 
-- Every `Issue` creates a new ID and consumes the session that the browser presented, in the same store operation. A missing old record does not prevent the new login.
+- Every `Issue` creates a new ID and consumes the session that the client presented, in the same store operation. A missing old record does not prevent the new login.
 - `Logout` deletes the server state before clearing the cookie.
 - `Revoke` ends a session by its stored key, independently of HTTP.
 - Ending every session of one user needs an index by subject, which the application's store provides.
@@ -98,15 +117,15 @@ The store has three atomic operations, `Replace`, `Use` and `Delete`, described 
 
 Strict validation means that a browser holding a malformed or duplicate cookie can neither sign in nor log out. `ResetInvalidCookie` is the way out.
 
-- It clears the cookie for exactly this manager's host-only, root-path scope.
+- It clears the cookie for exactly this manager's root-path scope, with its own `Domain`, `SameSite` and `Partitioned` attributes. Without `Domain` that is the host-only cookie.
 - It acts only on an absent, malformed or duplicate cookie. A single well-formed cookie returns `ErrCookieWellFormed` and is left alone, so that a normal logout can revoke the record.
 - It never looks up, authenticates, touches, rotates or revokes a record. A session that exists on the server stays until it expires or is revoked.
 
-Do not guess other paths, domains or cookie names to clear. A cookie outside this scope has to be removed in the browser settings.
+Do not guess other paths, domains or cookie names to clear. A cookie outside this scope has to be removed in the browser settings. `Bearer` needs no reset: the client chooses the token it sends and discards one that is rejected.
 
 ## Browser flows
 
-Serve every browser flow over HTTPS. `AllowHTTP` in `session` and `mcpoauth` is an explicit choice for a deployment that is reached without TLS: a loopback address, or a private network whose transport is already protected. Protect every state-changing route against CSRF: login before a session exists, activity updates, reauthentication, cookie reset and logout. Register mutations as POST handlers only. The samples wrap their whole router in Go's `http.NewCrossOriginProtection`.
+Serve every browser flow over HTTPS. `AllowHTTP` in `session`, `oidc` and `mcpoauth` is an explicit choice for a deployment that is reached without TLS: a loopback address, or a private network whose transport is already protected. Protect every state-changing route that relies on a cookie against CSRF: login before a session exists, activity updates, reauthentication, cookie reset and logout. Register mutations as POST handlers only. The cookie samples wrap their whole router in Go's `http.NewCrossOriginProtection`. A bearer token is not subject to CSRF, because the browser never sends it by itself.
 
 ## References
 

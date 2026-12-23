@@ -5,7 +5,7 @@ description: Verify a password and issue a server-side session, then run the HTT
 
 ## From a password to a session
 
-Serve the login page and the rest of the browser flow over **HTTPS**. Apply **CSRF protection to every state-changing browser route**, including login before a session exists, activity updates, reauthentication, cookie recovery and logout. Register mutations as POST handlers. For Go 1.25+, the sample protects the whole router with `http.NewCrossOriginProtection().Handler(mux)` and serves that handler over TLS.
+Serve the login page and the rest of the browser flow over **HTTPS**. Apply **CSRF protection to every state-changing browser route**, including login before a session exists, activity updates, reauthentication, cookie recovery and logout. Register mutations as POST handlers. For Go 1.25+, the sample protects the whole router with `http.NewCrossOriginProtection().Handler(mux)` and serves that handler over TLS. This page uses the default configuration, for pages and API on one host. For other layouts, such as an API on its own host or a mobile app, see [Deployments](/authlume/guides/deployments/).
 
 Implement a `password.Lookup` function that loads an opaque subject ID and a hash created by `auth.Hash`, the method of the configured authenticator. Return `password.ErrNotFound` for an unknown identifier. The application owns password enrollment, login throttling and account policy.
 
@@ -54,5 +54,6 @@ Open <https://127.0.0.1:8443/> with the temporary certificate trusted for this d
 
 - [Passwords](/authlume/guides/password/): algorithms, errors and migrating records
 - [Sessions](/authlume/guides/sessions/): lifetimes, fresh authentication and a shared store
+- [Deployments](/authlume/guides/deployments/): separate hosts and sites, bearer tokens and local development over HTTP
 - [TOTP](/authlume/guides/totp/) and [WebAuthn and passkeys](/authlume/guides/webauthn/): second factors
 - [OpenID Connect](/authlume/guides/oidc/) and [MCP OAuth](/authlume/guides/mcp-oauth/)

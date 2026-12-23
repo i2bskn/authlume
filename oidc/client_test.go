@@ -1051,3 +1051,176 @@ func TestIdentityChecksClaimsItself(t *testing.T) {
 		})
 	}
 }
+
+// beginCookie runs Begin and returns the single login cookie it sets.
+func beginCookie(t *testing.T, c *Client) *http.Cookie {
+	t.Helper()
+	w := httptest.NewRecorder()
+	if err := c.Begin(w, httptest.NewRequest("POST", "https://app.example/login", nil)); err != nil {
+		t.Fatal(err)
+	}
+	cookies := w.Result().Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("got %d cookies, want one", len(cookies))
+	}
+	return cookies[0]
+}
+
+func TestDefaultLoginCookieUnchanged(t *testing.T) {
+	idp := newTestIssuer(t)
+	c := beginCookie(t, idp.client(t))
+	if !strings.HasPrefix(c.Name, "__Host-authlume-oidc-") || len(c.Name) != len("__Host-authlume-oidc-")+43 ||
+		!c.Secure || !c.HttpOnly || c.SameSite != http.SameSiteLaxMode || c.Path != "/" || c.Domain != "" || c.MaxAge != 600 {
+		t.Fatalf("unexpected login cookie %+v", c)
+	}
+}
+
+// newPlainTestIssuer is newTestIssuer served over http without TLS.
+func newPlainTestIssuer(t *testing.T) *testIssuer {
+	t.Helper()
+	idp := &testIssuer{keys: newSigningKeys(t)}
+	idp.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u := "http://" + r.Host
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/keys":
+			json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
+				{Key: &idp.keys.rsa.PublicKey, KeyID: "rsa", Use: "sig"},
+			}})
+		case "/token":
+			idp.mu.Lock()
+			token := idp.idToken
+			idp.mu.Unlock()
+			if user, pass, ok := r.BasicAuth(); r.Method != http.MethodPost || !ok || user != "client" || pass != "secret" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			json.NewEncoder(w).Encode(map[string]string{"access_token": "fixture", "token_type": "Bearer", "id_token": token})
+		default:
+			w.Write([]byte(`{"issuer":"` + u + `","authorization_endpoint":"` + u + `/auth","token_endpoint":"` + u +
+				`/token","jwks_uri":"` + u + `/keys"}`))
+		}
+	}))
+	t.Cleanup(idp.Close)
+	return idp
+}
+
+func checkPlainLoginCookie(t *testing.T, c *http.Cookie) {
+	t.Helper()
+	if !strings.HasPrefix(c.Name, "authlume-oidc-") || len(c.Name) != len("authlume-oidc-")+43 || c.Secure ||
+		!c.HttpOnly || c.SameSite != http.SameSiteLaxMode || c.Path != "/" || c.Domain != "" || c.MaxAge != 600 {
+		t.Fatalf("unexpected login cookie %+v", c)
+	}
+}
+
+func TestAllowHTTPRedirectURL(t *testing.T) {
+	idp := newTestIssuer(t)
+	cfg := idp.config()
+	cfg.RedirectURL = "http://127.0.0.1:8080/callback"
+	if _, err := New(t.Context(), cfg, NewMemoryStore()); err == nil {
+		t.Fatal("accepted an http RedirectURL without AllowHTTP")
+	}
+	cfg.AllowHTTP = true
+	c, err := New(t.Context(), cfg, NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkPlainLoginCookie(t, beginCookie(t, c))
+	// The default callback keeps the __Host- cookie even with AllowHTTP.
+	cfg.RedirectURL = "https://app.example/callback"
+	c, err = New(t.Context(), cfg, NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lc := beginCookie(t, c); !strings.HasPrefix(lc.Name, "__Host-authlume-oidc-") || !lc.Secure {
+		t.Fatalf("unexpected login cookie %+v", lc)
+	}
+}
+
+func TestAllowHTTPInvalidURLs(t *testing.T) {
+	bad := []string{"ftp://app.example/a", "http://user@app.example/a", "http://app.example/a#fragment",
+		"http://app.example/a?x=1", "http://app.example/a?", "http://:80/a", "https://user@app.example/a"}
+	for _, raw := range bad {
+		for _, cfg := range []Config{
+			{Issuer: "https://issuer.example", RedirectURL: raw},
+			{Issuer: raw, RedirectURL: "http://127.0.0.1:8080/callback"},
+		} {
+			var transport countingTransport
+			cfg.ClientID, cfg.ClientSecret, cfg.Transport, cfg.AllowHTTP = "app", "secret", &transport, true
+			if _, err := New(t.Context(), cfg, NewMemoryStore()); err == nil || !strings.Contains(err.Error(), "configuration") {
+				t.Errorf("issuer %q, redirect %q: got %v", cfg.Issuer, cfg.RedirectURL, err)
+			}
+			if transport.calls.Load() != 0 {
+				t.Errorf("issuer %q, redirect %q: contacted the provider", cfg.Issuer, cfg.RedirectURL)
+			}
+		}
+	}
+	var transport countingTransport
+	cfg := Config{Issuer: "http://issuer.example", ClientID: "app", ClientSecret: "secret",
+		RedirectURL: "https://app.example/callback", Transport: &transport}
+	if _, err := New(t.Context(), cfg, NewMemoryStore()); err == nil || !strings.Contains(err.Error(), "configuration") {
+		t.Errorf("http issuer without AllowHTTP: got %v", err)
+	}
+}
+
+func TestAllowHTTPKeepsHTTPSMetadata(t *testing.T) {
+	for _, tt := range []struct{ name, auth, token, jwks string }{
+		{"plaintext authorization", "http://elsewhere.example/auth", "", ""},
+		{"plaintext token", "", "http://elsewhere.example/token", ""},
+		{"plaintext keys", "", "", "http://elsewhere.example/keys"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			idp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				u := "https://" + r.Host
+				choose := func(v, fallback string) string {
+					if v != "" {
+						return v
+					}
+					return fallback
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Write([]byte(`{"issuer":"` + u + `","authorization_endpoint":"` + choose(tt.auth, u+"/auth") +
+					`","token_endpoint":"` + choose(tt.token, u+"/token") + `","jwks_uri":"` + choose(tt.jwks, u+"/keys") + `"}`))
+			}))
+			defer idp.Close()
+			cfg := Config{Issuer: idp.URL, ClientID: "client", ClientSecret: "secret", RedirectURL: "http://127.0.0.1:8080/callback",
+				Transport: idp.Client().Transport, AllowHTTP: true}
+			if _, err := New(t.Context(), cfg, NewMemoryStore()); err == nil || !strings.Contains(err.Error(), "metadata") {
+				t.Fatalf("accepted http metadata from an https issuer: %v", err)
+			}
+		})
+	}
+}
+
+func TestAllowHTTPIssuer(t *testing.T) {
+	idp := newPlainTestIssuer(t)
+	cfg := Config{Issuer: idp.URL, ClientID: "client", ClientSecret: "secret", RedirectURL: "http://127.0.0.1:8080/callback"}
+	if _, err := New(t.Context(), cfg, NewMemoryStore()); err == nil {
+		t.Fatal("accepted an http issuer without AllowHTTP")
+	}
+	cfg.AllowHTTP = true
+	c, err := New(t.Context(), cfg, NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkPlainLoginCookie(t, beginCookie(t, c))
+	identity, err := idp.login(t, c, AuthorizationOptions{}, func(nonce string) string {
+		return signToken(t, jose.RS256, idp.keys.rsa, "rsa", idp.payload(t, nonce, nil))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if identity.ID != (ExternalID{Issuer: idp.URL, Subject: "subject"}) {
+		t.Fatalf("got identifier %+v", identity.ID)
+	}
+	// An https application keeps its __Host- cookie with an http issuer.
+	cfg.RedirectURL = "https://app.example/callback"
+	c, err = New(t.Context(), cfg, NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lc := beginCookie(t, c); !strings.HasPrefix(lc.Name, "__Host-authlume-oidc-") || !lc.Secure || !lc.HttpOnly {
+		t.Fatalf("unexpected login cookie %+v", lc)
+	}
+}

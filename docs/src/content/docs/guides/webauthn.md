@@ -29,7 +29,7 @@ Use a stable opaque subject of 1 to 64 bytes, and keep email addresses and other
 Every flow has a Begin call and a Finish call. Begin returns options for the browser and a **handle** for the pending ceremony.
 
 1. Return the options to the browser as JSON and pass them to `navigator.credentials.create` or `navigator.credentials.get`.
-2. Put the handle in a cookie that is `Secure`, `HttpOnly`, `SameSite` and host-only. The handle binds the ceremony to this browser.
+2. Return the handle only to the client that started the ceremony, and require it at Finish. Put it in a cookie that is `Secure`, `HttpOnly`, `SameSite` and host-only, or return it in the response body to a page that keeps no cookie for this host, such as a frontend that calls the API with a bearer token. The handle binds the ceremony to this client.
 3. Pass the handle and the browser's response to the matching Finish call. It returns the subject of the ceremony.
 
 A ceremony lives for five minutes and is consumed by its Finish call, even when that call fails.

@@ -13,7 +13,7 @@ const packages = [
     pkg: "session",
     deps: "stdlib",
     title: "Server-side sessions",
-    body: "Idle and absolute lifetimes, a <code>__Host-</code> cookie, rotation on login and revocation on logout.",
+    body: "Idle and absolute lifetimes, rotation on login and revocation on logout. The ID travels in a <code>__Host-</code> cookie by default, or in the <code>Authorization</code> header.",
     href: `${base}/guides/sessions/`,
   },
   {
@@ -50,7 +50,7 @@ const packages = [
 const enforced = [
   "Password checks in constant time, with dummy work for unknown identifiers",
   "Server-side validation of every session",
-  "Secure, HttpOnly, host-only session cookies",
+  "Secure, HttpOnly, host-only session cookies by default",
   "Revocation on logout and on refresh token reuse",
   "Single-use, 60-second authorization codes bound to PKCE",
 ];

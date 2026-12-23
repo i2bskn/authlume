@@ -83,13 +83,23 @@ func (c Claims) GoString() string { return c.String() }
 func (c Claims) LogValue() slog.Value { return slog.StringValue(c.String()) }
 
 // Config is trusted application configuration for one confidential client.
-// RedirectURL must be a dedicated HTTPS callback with no query string. Use a
-// distinct callback URI per issuer. The issuer must support client_secret_basic
-// and S256, and must sign ID tokens with RS256 unless SigningAlgs says otherwise.
-// Transport defaults to the standard HTTPS transport.
+// RedirectURL must be a dedicated HTTPS callback with no query string, unless
+// AllowHTTP permits http. Use a distinct callback URI per issuer. The issuer
+// must support client_secret_basic and S256, and must sign ID tokens with
+// RS256 unless SigningAlgs says otherwise. Transport defaults to
+// http.DefaultTransport.
 type Config struct {
 	Issuer, ClientID, ClientSecret, RedirectURL string
 	Transport                                   http.RoundTripper
+	// AllowHTTP also accepts the http scheme for Issuer and RedirectURL, for a
+	// provider or an application reached without TLS: on a loopback address or
+	// inside a private network whose transport is already protected. The
+	// provider's authorization, token and JWKS endpoints may use http only when
+	// Issuer does. Every other rule for these URLs is unchanged. With an http
+	// RedirectURL the login cookie is issued without Secure and named
+	// authlume-oidc-<hash> instead of __Host-authlume-oidc-<hash>. The zero
+	// value accepts https only.
+	AllowHTTP bool
 	// SigningAlgs lists the signature algorithms accepted for ID tokens. When
 	// it is empty only RS256 is accepted. An ID token signed with any other
 	// algorithm is rejected, including RS256 when the list omits it.
@@ -178,19 +188,30 @@ type Client struct {
 	store                 Store
 	cookieName            string
 	requireResponseIssuer bool
+	// insecureCookie issues the login cookie without Secure for an http RedirectURL.
+	insecureCookie bool
 }
 
-func httpsURL(raw string, allowQuery bool) bool {
+// validURL accepts an absolute https URL, or an http one when allowHTTP, with
+// a host and no userinfo or fragment. A query is accepted only when allowQuery.
+func validURL(raw string, allowQuery, allowHTTP bool) bool {
 	u, err := url.Parse(raw)
-	return err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil &&
+	return err == nil && (u.Scheme == "https" || allowHTTP && u.Scheme == "http") && u.Hostname() != "" && u.User == nil &&
 		!strings.Contains(raw, "#") && (allowQuery || u.RawQuery == "" && !u.ForceQuery)
 }
 
-// New discovers a fixed provider over HTTPS. Reuse the client across requests.
+// plainHTTP reports whether raw parses as an http URL.
+func plainHTTP(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "http"
+}
+
+// New discovers a fixed provider over HTTPS, or over http when AllowHTTP and
+// Issuer permit it. Reuse the client across requests.
 func New(ctx context.Context, cfg Config, store Store) (*Client, error) {
 	algs, ok := signingAlgs(cfg.SigningAlgs)
 	scopes, scopesOK := requestedScopes(cfg.Scopes)
-	if store == nil || !httpsURL(cfg.Issuer, false) || !httpsURL(cfg.RedirectURL, false) ||
+	if store == nil || !validURL(cfg.Issuer, false, cfg.AllowHTTP) || !validURL(cfg.RedirectURL, false, cfg.AllowHTTP) ||
 		cfg.ClientID == "" || cfg.ClientSecret == "" || !ok || !scopesOK {
 		return nil, errors.New("oidc: invalid client configuration")
 	}
@@ -213,17 +234,28 @@ func New(ctx context.Context, cfg Config, store Store) (*Client, error) {
 		provider.ProviderConfig
 		ResponseIssuer bool `json:"authorization_response_iss_parameter_supported"`
 	}
+	// Discovered endpoints may use http only when the configured issuer does,
+	// so that fetched metadata cannot downgrade an https provider.
+	plainIssuer := cfg.AllowHTTP && plainHTTP(cfg.Issuer)
 	if err := p.Claims(&meta); err != nil || meta.IssuerURL != cfg.Issuer ||
-		!httpsURL(meta.AuthURL, true) || !httpsURL(meta.TokenURL, true) || !httpsURL(meta.JWKSURL, true) {
+		!validURL(meta.AuthURL, true, plainIssuer) || !validURL(meta.TokenURL, true, plainIssuer) ||
+		!validURL(meta.JWKSURL, true, plainIssuer) {
 		return nil, errors.New("oidc: invalid provider metadata")
 	}
 	endpoint := p.Endpoint()
 	endpoint.AuthStyle = oauth2.AuthStyleInHeader
 	namespace, _ := json.Marshal([3]string{cfg.Issuer, cfg.ClientID, cfg.RedirectURL})
 	sum := sha256.Sum256(namespace)
+	// The login cookie follows the callback's scheme, not AllowHTTP, so an
+	// http issuer does not weaken the cookie of an https application.
+	insecureCookie := plainHTTP(cfg.RedirectURL)
+	cookiePrefix := "__Host-authlume-oidc-"
+	if insecureCookie {
+		cookiePrefix = "authlume-oidc-"
+	}
 	return &Client{
 		issuer: cfg.Issuer, http: hc, store: store, requireResponseIssuer: meta.ResponseIssuer, algs: algs,
-		cookieName: "__Host-authlume-oidc-" + base64.RawURLEncoding.EncodeToString(sum[:]),
+		cookieName: cookiePrefix + base64.RawURLEncoding.EncodeToString(sum[:]), insecureCookie: insecureCookie,
 		oauth: oauth2.Config{
 			ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret, RedirectURL: cfg.RedirectURL,
 			Endpoint: endpoint, Scopes: scopes,
@@ -257,7 +289,7 @@ func (c *Client) key(state, cookie string) Key {
 
 func (c *Client) cookie(value string, maxAge int) *http.Cookie {
 	return &http.Cookie{Name: c.cookieName, Value: value, MaxAge: maxAge, Path: "/",
-		Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode}
+		Secure: !c.insecureCookie, HttpOnly: true, SameSite: http.SameSiteLaxMode}
 }
 
 func privateResponse(w http.ResponseWriter) {
@@ -266,7 +298,8 @@ func privateResponse(w http.ResponseWriter) {
 }
 
 // Begin starts a login and sends a 303. Mount on a CSRF-protected POST route
-// served over HTTPS. Starting again supersedes the prior browser attempt.
+// on the same scheme and host as RedirectURL: HTTPS unless AllowHTTP permits
+// an http RedirectURL. Starting again supersedes the prior browser attempt.
 func (c *Client) Begin(w http.ResponseWriter, r *http.Request) error {
 	return c.BeginWithOptions(w, r, AuthorizationOptions{})
 }

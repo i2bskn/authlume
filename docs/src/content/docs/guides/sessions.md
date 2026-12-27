@@ -77,11 +77,25 @@ Before a sensitive action, such as changing a password or exporting data, check 
 state, err := sessions.RequireFresh(r, 15*time.Minute)
 if errors.Is(err, session.ErrReauthenticationRequired) {
 	// The session is valid but the login is too old. Authenticate the same
-	// subject again under the current policy, then call Issue.
+	// subject again under the current policy, then issue a new session.
 }
 ```
 
-Activity does not refresh the authentication time. Only a new complete login followed by `Issue` does.
+Activity does not refresh the authentication time. Only a new authentication does.
+
+### After a login at another system
+
+`Issue` records the current time as the authentication time. That is right when the application has just verified the user itself, for example with a password. An OpenID Connect provider with a live single sign-on session completes a login without asking the user for anything, so the user may have authenticated hours earlier. After such a login, pass the time that the provider reports.
+
+```go
+err := sessions.IssueWithAuthTime(w, r, subject, authTime)
+```
+
+- **Use it for every login at that system.** If one route still calls `Issue`, signing in there again makes the session fresh without a new authentication.
+- **Pass the zero time when the authentication time is unknown.** The session is valid, and `RequireFresh` always returns `session.ErrReauthenticationRequired` for it.
+- **The lifetimes do not change.** `Idle` and `Absolute` count from the moment the session is issued.
+
+[OpenID Connect](/authlume/guides/oidc/#issue-the-session) shows the callback and how to make the provider authenticate the user again.
 
 ## Cookie name and attributes
 
@@ -135,9 +149,9 @@ state, err := tokens.Read(r)
 err = tokens.Logout(r)
 ```
 
-`BearerConfig` has `Idle`, `Absolute` and `Now` with the same defaults and rules as `Config`. `Touch`, `RequireFresh` and `Revoke` work as on `Manager`. The client sends `Authorization: Bearer <token>`. The scheme is matched without regard to case, and one or more spaces separate it from the token.
+`BearerConfig` has `Idle`, `Absolute` and `Now` with the same defaults and rules as `Config`. `Touch`, `RequireFresh` and `Revoke` work as on `Manager`, and so does `IssueWithAuthTime(r, subject, authTime)`, which returns a token like `Issue`. The client sends `Authorization: Bearer <token>`. The scheme is matched without regard to case, and one or more spaces separate it from the token.
 
-| The request carries | `Issue` | `Read`, `Touch`, `RequireFresh` | `Logout` |
+| The request carries | `Issue`, `IssueWithAuthTime` | `Read`, `Touch`, `RequireFresh` | `Logout` |
 | --- | --- | --- | --- |
 | No `Authorization` header, or another scheme such as `Basic` | Starts a session without replacing one | `session.ErrInvalid` | Does nothing and succeeds |
 | The Bearer scheme without exactly one well-formed session ID, or more than one `Authorization` header | `session.ErrInvalid`, and the store is unchanged | `session.ErrInvalid` | `session.ErrInvalid` |
@@ -151,7 +165,7 @@ The [bearer example](https://github.com/i2bskn/authlume/tree/main/examples/beare
 
 ## Recover an unreadable cookie
 
-This section applies to the cookie `Manager`. Its `Read`, `Touch`, `Issue` and `Logout` all return `session.ErrInvalid` for a malformed cookie or for two cookies with the session's name, and change nothing. A browser can be left in that state by an older deployment, by another app on the host or, with `Domain`, by another host under the domain. Offer an explicit recovery form for it.
+This section applies to the cookie `Manager`. Its `Read`, `Touch`, `RequireFresh`, `Issue`, `IssueWithAuthTime` and `Logout` all return `session.ErrInvalid` for a malformed cookie or for two cookies with the session's name, and change nothing. A browser can be left in that state by an older deployment, by another app on the host or, with `Domain`, by another host under the domain. Offer an explicit recovery form for it.
 
 ```go
 // A CSRF-protected POST handler:
@@ -181,6 +195,7 @@ A store has three operations. Each must be atomic, and operations on the same ke
 | `Delete(ctx, key)` | Remove the record. Succeed when it is already gone. |
 
 - The key is the SHA-256 digest of the session ID. The ID itself never reaches the store.
+- Store `AuthenticatedAt` as given. It can be earlier or later than the insertion, or the zero time when it is unknown. Do not let the database replace the zero time with a default such as the current time, because `RequireFresh` would then accept the session.
 - A record is expired when `now` is equal to or later than a deadline.
 - Return a backend failure as an error distinct from `session.ErrInvalid`, so the application can report the service as unavailable instead of signing the user out.
 - Remove expired records on a schedule. `Use` may also remove the ones it finds.

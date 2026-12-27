@@ -104,7 +104,7 @@ auth, err := password.New(lookup, policy,
 )
 ```
 
-A successful `Authenticate` for an old record sets `result.Rehash`. Replace the record then.
+A successful `Authenticate` for an old record sets `result.Rehash`, with [a few exceptions](#records-that-never-migrate). Replace the record then.
 
 ```go
 if result.Rehash {
@@ -140,6 +140,10 @@ To roll back, return to step 1. While instances of both steps are running, a rec
 ### Records that never migrate
 
 A record is replaced only when its user signs in. Before removing the option, count the remaining records by calling `auth.NeedsRehash` for each one, or by matching the old record prefix in a query, and decide what happens to them, for example a forced password reset. Once the option is removed, those records return `ErrRecord`.
+
+`Rehash` also stays false for a password that ends in a NUL byte, or that has at most 32 bytes and is not valid UTF-8. PBKDF2 ignores NUL bytes at the end of a password of up to 64 bytes and treats a longer password like its raw SHA-256 digest. Such an input may therefore not be the password itself, and encoding it with Argon2id would lock the user out. Passwords that people type and that arrive as UTF-8 are not affected.
+
+An application that always passes a raw digest computed on the server can check `auth.NeedsRehash` on the stored record instead of `result.Rehash`, after a successful `Authenticate`. All its inputs have the same length, so none of them can stand in for another.
 
 ## Try the example
 

@@ -110,7 +110,8 @@ func routes(client *oidc.Client, sessions *session.Manager, policy accountPolicy
 			http.Error(w, "Additional authentication required", http.StatusForbidden)
 			return
 		}
-		if err := sessions.Issue(w, r, policy.local); err != nil {
+		// The provider may have authenticated the user long before this login.
+		if err := sessions.IssueWithAuthTime(w, r, policy.local, id.Assurance.AuthTime); err != nil {
 			if errors.Is(err, session.ErrInvalid) {
 				w.Header().Set("Content-Type", "text/html; charset=utf-8")
 				w.WriteHeader(http.StatusConflict)

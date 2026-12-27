@@ -132,6 +132,11 @@ A passkey also works as a second factor through `BeginVerification`.
 
 No call promotes a second-factor key. Enroll it again with `BeginPasskeyRegistration`. The browser excludes an authenticator that is already registered, so the application has to delete the old key first. Deleting the only factor locks the user out if the new enrollment fails, so do this while another verified factor remains, or enroll a different authenticator as the passkey.
 
+## Accepted keys
+
+- **RSA keys have at most 8192 bits.** Checking a signature with a much larger key takes seconds. Every Finish call returns `webauthn.ErrInvalid` for a larger key, including one that was stored before this limit existed.
+- **Attestation is not verified.** The options do not ask for it, and a statement that arrives anyway is treated as `none`. A registered key therefore does not prove which authenticator model holds it.
+
 ## Implement the stores
 
 ### Credentials

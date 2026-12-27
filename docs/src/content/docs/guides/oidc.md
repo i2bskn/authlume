@@ -92,7 +92,20 @@ if a.ACR == acceptedACR && time.Since(a.AuthTime) < 5*time.Minute {
 }
 ```
 
-The presence of a claim proves nothing by itself. Check the signed value against what this exact issuer documents for it. Only the branch that satisfies the policy calls `sessions.Issue`.
+The presence of a claim proves nothing by itself. Check the signed value against what this exact issuer documents for it. Only the branch that satisfies the policy issues a session.
+
+## Issue the session
+
+Pass the provider's authentication time to the session.
+
+```go
+err := sessions.IssueWithAuthTime(w, r, subject, identity.Assurance.AuthTime)
+```
+
+A provider with a live single sign-on session completes a login without asking the user for anything. `sessions.Issue` records the current time, so after such a login [`RequireFresh`](/authlume/guides/sessions/#require-fresh-authentication) would accept an authentication that is hours old, and anyone who gets hold of the browser for a moment could pass the check by signing in again. Use `IssueWithAuthTime` in every callback.
+
+- **`AuthTime` is zero when the ID token has no `auth_time` claim.** A provider may leave the claim out unless the login requests a maximum age. The session is valid, but `RequireFresh` always asks for a new authentication.
+- **After a second factor of the application's own**, the provider's time is still the strict choice. Call `sessions.Issue` there only when that factor alone is enough for the sensitive actions.
 
 ## Read other claims
 
@@ -119,7 +132,7 @@ if !ok || !isBool || !verified {
 - Scopes only change what the ID token contains. The access token is discarded, `offline_access` is refused, and the list is not compared with the provider's metadata: a scope the provider rejects makes every login fail with `oidc.ErrInvalid`.
 - What a claim means depends on the issuer. Check what this exact issuer guarantees for `email_verified`, and read issuer-specific claims such as Google's `hd` the same way.
 - The rule in [Link the identity to an account](#link-the-identity-to-an-account) is unchanged: a matching address never links an identity to an existing account. Use claims to decide whether to accept an unknown issuer and subject pair, at the first sign-in. On later sign-ins the account is found by issuer and subject alone.
-- Claims can contain personal data. `Claims` prints as a count in logs, but read the claims you need and do not store or serialize the whole map.
+- Claims can contain personal data, so `Claims` prints as a count, in logs and as JSON. An `Identity` that is stored as JSON loses its claims and cannot be decoded again. Read the claims you need and store only those.
 
 ## Ask the provider for more
 
@@ -137,6 +150,21 @@ err := client.BeginWithOptions(w, r, oidc.AuthorizationOptions{
 - A maximum age requires the signed `auth_time` claim and is checked at the callback. Zero requires authentication at or after the start of this login.
 - An ACR preference or a login prompt is a request, not proof. Check the actual signed ACR afterwards.
 - A shared store must round-trip `StartedAt` and `MaxAgeSeconds`, including the difference between absent and zero. Upgrade every callback handler and store before enabling freshness requests.
+
+### Authenticate again before a sensitive action
+
+When `RequireFresh` returns `session.ErrReauthenticationRequired`, start a login with a maximum age of zero from a CSRF-protected POST route.
+
+```go
+maxAge := int64(0)
+err := client.BeginWithOptions(w, r, oidc.AuthorizationOptions{MaxAgeSeconds: &maxAge})
+```
+
+The provider has to authenticate the user again, and the callback checks that with the signed `auth_time`. It then issues the session as for every other login, and the sensitive action calls `RequireFresh` again.
+
+- **Act for the subject that `RequireFresh` returns.** The user can sign in as somebody else at the provider.
+- **`Prompt: "login"` does not replace the maximum age.** The provider can ignore it, and it does not make the `auth_time` claim required.
+- **A provider that does not support `max_age`** can make such logins fail with `oidc.ErrInvalid`. Verify a factor of the application's own instead, for the subject that `sessions.Read` returns, then call `sessions.Issue`.
 
 ## Return the browser where it started
 
@@ -188,7 +216,7 @@ An ID token signed with an algorithm that is not listed is rejected, including R
 - Discovery runs once in `New` with the given context. Signing keys are refreshed through a shared cache with the client's own time-bounded HTTP client. Discovery and key responses are limited to 1 MiB.
 - A pending login expires after ten minutes. Each browser has one pending login per client, and a new start replaces it.
 - An unmatched or failed lookup keeps the browser's cookie, so that another pending login can still finish.
-- The token's `nbf` is enforced to the second. Keep the server clock synchronized.
+- The token's `nbf`, and its `auth_time` when a maximum age is requested, are compared with the server clock without tolerance. Keep the server clock synchronized.
 - Limit login starts per client and overall.
 - Keep mutually untrusted applications on separate hosts. When the session cookie has a `Domain`, every host under it receives the session, so keep untrusted applications outside that domain.
 

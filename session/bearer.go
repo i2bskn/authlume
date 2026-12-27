@@ -79,12 +79,25 @@ func bearerKey(r *http.Request) (*Key, error) {
 // response: return the token to the client, for example in a JSON body. For
 // reauthentication, the application must first verify the intended subject
 // under current policy.
+//
+// Issue records the current time as the authentication time. After a login at
+// another system, such as an OpenID Connect provider, use IssueWithAuthTime.
 func (b *Bearer) Issue(r *http.Request, subject string) (Token, error) {
+	return b.issue(r, subject, nil)
+}
+
+// IssueWithAuthTime is Issue for a user who authenticated at authTime, with
+// the rules of Manager.IssueWithAuthTime.
+func (b *Bearer) IssueWithAuthTime(r *http.Request, subject string, authTime time.Time) (Token, error) {
+	return b.issue(r, subject, &authTime)
+}
+
+func (b *Bearer) issue(r *http.Request, subject string, authTime *time.Time) (Token, error) {
 	previous, err := bearerKey(r)
 	if err != nil {
 		return Token{}, err
 	}
-	raw, state, err := b.core.issue(r.Context(), previous, subject)
+	raw, state, err := b.core.issue(r.Context(), previous, subject, authTime)
 	if err != nil {
 		return Token{}, err
 	}
@@ -111,7 +124,8 @@ func (b *Bearer) Touch(r *http.Request) (State, error) {
 }
 
 // RequireFresh passively validates a session and requires authentication
-// within maxAge. At equality it requires reauthentication.
+// within maxAge. At equality it requires reauthentication. A session with a
+// zero AuthenticatedAt always requires it.
 func (b *Bearer) RequireFresh(r *http.Request, maxAge time.Duration) (State, error) {
 	key, err := bearerKey(r)
 	if err != nil {

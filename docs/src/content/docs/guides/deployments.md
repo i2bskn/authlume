@@ -46,7 +46,7 @@ handler := csrf.Handler(mux)
 
 - **CSRF.** `http.NewCrossOriginProtection` rejects a state-changing request with `Sec-Fetch-Site: same-site`, so add the frontend's exact origin with `AddTrustedOrigin`.
 - **CORS.** The API answers the frontend's requests, including the preflight, with `Access-Control-Allow-Origin` set to the exact frontend origin and `Access-Control-Allow-Credentials: true`. Authlume does not send CORS headers.
-- **Sign-in.** Call `Issue` on the API host, so that the cookie belongs to it. An `oidc` callback is a top-level navigation and works the same way: register a callback URL on the API host and redirect to the frontend afterwards.
+- **Sign-in.** Issue the session on the API host, so that the cookie belongs to it. An `oidc` callback is a top-level navigation and works the same way: register a callback URL on the API host and redirect to the frontend afterwards.
 
 ## 3. A web server on another host that also reads the session
 
@@ -198,9 +198,9 @@ The [OpenID Connect example](https://github.com/i2bskn/authlume/tree/main/exampl
 
 ## SameSite and cookie names
 
-- **`SameSite=Strict` and `oidc`.** The redirect after `Issue` in an `oidc` callback is still part of a navigation that started on the provider's site, so the browser does not send a `Strict` cookie and the user appears signed out. Use `Lax`, or answer the callback with a page of the application that then navigates to the destination, so that the next navigation starts on the application's own site.
+- **`SameSite=Strict` and `oidc`.** The redirect after an `oidc` callback has issued the session is still part of a navigation that started on the provider's site, so the browser does not send a `Strict` cookie and the user appears signed out. Use `Lax`, or answer the callback with a page of the application that then navigates to the destination, so that the next navigation starts on the application's own site.
 - **`Partitioned` goes with `SameSite=None`.** `Lax` and `Strict` cookies are not sent in a third-party context at all.
-- **Two cookies of the same name.** They make `Read`, `Touch`, `Issue` and `Logout` return `session.ErrInvalid`, and `ResetInvalidCookie` cannot remove the one with other attributes. This happens when:
+- **Two cookies of the same name.** They make `Read`, `Touch`, `RequireFresh`, `Issue`, `IssueWithAuthTime` and `Logout` return `session.ErrInvalid`, and `ResetInvalidCookie` cannot remove the one with other attributes. This happens when:
   - `Domain` is added or removed with `AllowHTTP`, since the name stays `authlume`.
   - The value of `Domain` changes, since the `__Secure-` name stays.
 

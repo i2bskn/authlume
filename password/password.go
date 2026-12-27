@@ -96,6 +96,13 @@ func WithAlgorithm(alg Algorithm) Option {
 // algorithms. New records still use the algorithm selected with WithAlgorithm.
 // A successful Authenticate for such a record sets Result.Rehash.
 //
+// Rehash stays false for a password that ends in a NUL byte, or that has at
+// most 32 bytes and is not valid UTF-8. PBKDF2 ignores NUL bytes at the end of
+// a password of up to 64 bytes and treats a longer password like its raw
+// SHA-256 digest, as HMAC does with its key. Such an input may therefore not be
+// the password itself, and encoding it with another algorithm would lock the
+// user out.
+//
 // The given algorithms must be supported, distinct and different from the
 // algorithm selected with WithAlgorithm. The arguments are copied when
 // WithMigrationFrom is called. A call without arguments accepts no additional
@@ -180,7 +187,8 @@ type Result struct {
 	Decision Decision
 	// Rehash reports that the verified record uses an algorithm accepted only
 	// through WithMigrationFrom. Replace the record with the Authenticator's
-	// Hash of the password that was just verified.
+	// Hash of the password that was just verified. Rehash stays false for the
+	// inputs that WithMigrationFrom describes.
 	Rehash bool
 }
 
@@ -352,8 +360,9 @@ func (a *Authenticator) parse(record string) (alg Algorithm, salt, key []byte, e
 // records in the format of the configured algorithm and, when WithMigrationFrom
 // is set, of the algorithms named there; any other record returns ErrRecord. A
 // success for a record accepted only through WithMigrationFrom sets
-// Result.Rehash. Authenticate never changes the stored record. Lookup and policy
-// errors are for internal handling and may contain application details.
+// Result.Rehash, with the exceptions described there. Authenticate never changes
+// the stored record. Lookup and policy errors are for internal handling and may
+// contain application details.
 func (a *Authenticator) Authenticate(ctx context.Context, identifier, secret string) (Result, error) {
 	if a == nil || a.lookup == nil || a.policy == nil {
 		return Result{}, errConfiguration

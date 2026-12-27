@@ -3,6 +3,9 @@
 // passkey sign-in without a username. The caller authorizes enrollment and owns
 // MFA policy, account state, browser binding, recovery, rate limits and issuance
 // of application sessions.
+//
+// RSA keys of more than 8192 bits are refused with ErrInvalid, and attestation
+// is not verified.
 package webauthn
 
 import (

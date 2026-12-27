@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -98,6 +99,43 @@ func TestBearerDeadlinesAndFreshness(t *testing.T) {
 	}
 }
 
+// A Bearer records the given time like a Manager, and an unknown time is never
+// fresh.
+func TestBearerIssueWithAuthTime(t *testing.T) {
+	start := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name     string
+		authTime time.Time
+		maxAge   time.Duration
+		wantErr  error
+	}{
+		{"within the maximum age", start.Add(-10 * time.Minute), 10*time.Minute + time.Nanosecond, nil},
+		{"at the maximum age", start.Add(-10 * time.Minute), 10 * time.Minute, ErrReauthenticationRequired},
+		{"unknown", time.Time{}, math.MaxInt64, ErrReauthenticationRequired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := bearer(t, NewMemoryStore(), BearerConfig{Now: func() time.Time { return start }})
+			previous := bearerRequest("Bearer " + issueToken(t, b, bearerRequest()).Value)
+			token, err := b.IssueWithAuthTime(previous, "user", tc.authTime)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := bearerRequest("Bearer " + token.Value)
+			s, err := b.Read(r)
+			if err != nil || s.Subject != "user" || !s.AuthenticatedAt.Equal(tc.authTime) || !s.LastActivity.Equal(start) ||
+				!s.AbsoluteExpiry.Equal(start.Add(DefaultAbsolute)) || !token.Expires.Equal(s.AbsoluteExpiry) {
+				t.Fatalf("state %+v, token %+v, err %v", s, token, err)
+			}
+			if _, err := b.RequireFresh(r, tc.maxAge); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("require fresh: got %v, want %v", err, tc.wantErr)
+			}
+			if _, err := b.Read(previous); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("old session survived rotation: %v", err)
+			}
+		})
+	}
+}
+
 func TestBearerRotationAndLogout(t *testing.T) {
 	b := bearer(t, NewMemoryStore(), BearerConfig{})
 	a := issueToken(t, b, bearerRequest())
@@ -149,6 +187,7 @@ func TestBearerHeaderValidation(t *testing.T) {
 			func() error { _, err := b.Touch(r); return err },
 			func() error { _, err := b.RequireFresh(r, time.Hour); return err },
 			func() error { _, err := b.Issue(r, "user"); return err },
+			func() error { _, err := b.IssueWithAuthTime(r, "user", time.Now()); return err },
 			func() error { return b.Logout(r) },
 		} {
 			if err := op(); !errors.Is(err, ErrInvalid) {
@@ -250,6 +289,7 @@ func TestBearerStorageErrors(t *testing.T) {
 		func() error { _, err := b.Touch(r); return err },
 		func() error { _, err := b.RequireFresh(r, time.Hour); return err },
 		func() error { _, err := b.Issue(r, "user"); return err },
+		func() error { _, err := b.IssueWithAuthTime(r, "user", time.Now()); return err },
 		func() error { return b.Logout(r) },
 	} {
 		if err := op(); !errors.Is(err, context.Canceled) || errors.Is(err, ErrInvalid) {

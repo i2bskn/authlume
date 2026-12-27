@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -51,6 +52,7 @@ func TestHTTPSLogin(t *testing.T) {
 	now := time.Now().Unix()
 	for _, tc := range []flowCase{
 		{name: "approved pair and OIDC-only policy", want: 200},
+		{name: "provider session from hours ago", claims: map[string]any{"auth_time": now - 3*3600}, want: 200},
 		{name: "unknown subject with same verified email", claims: map[string]any{"sub": "other"}, want: 403},
 		{name: "MFA required with signed MFA claims and no app acceptance", requireMFA: true, claims: map[string]any{"amr": []string{"mfa"}, "acr": localACR, "auth_time": now}, want: 403},
 		{name: "MFA required with explicit fresh assurance", requireMFA: true, acceptACR: localACR, claims: map[string]any{"acr": localACR}, want: 200},
@@ -102,6 +104,7 @@ func testHTTPSFlow(t *testing.T, tc flowCase, signingKey *rsa.PrivateKey, public
 
 	var rotated atomic.Bool
 	var keyFetches atomic.Int32
+	var signedAuthTime atomic.Int64 // 0 when the ID token has no auth_time
 	var nextSigner jose.Signer
 	if tc.rotateTo != nil {
 		nextSigner, err = jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: tc.rotateTo}, (&jose.SignerOptions{}).WithHeader("kid", "second"))
@@ -204,6 +207,8 @@ func testHTTPSFlow(t *testing.T, tc flowCase, signingKey *rsa.PrivateKey, public
 				claims[k] = v
 			}
 		}
+		authTime, _ := claims["auth_time"].(int64)
+		signedAuthTime.Store(authTime)
 		payload, err := json.Marshal(claims)
 		if err != nil {
 			t.Error(err)
@@ -309,6 +314,26 @@ func testHTTPSFlow(t *testing.T, tc flowCase, signingKey *rsa.PrivateKey, public
 	if tc.want == http.StatusOK {
 		if resp.StatusCode != http.StatusOK || string(account) != "local-account-7\n" {
 			t.Fatal("local session missing")
+		}
+		// The session carries the provider's authentication time, so signing in
+		// again with an old provider session does not pass RequireFresh.
+		req := httptest.NewRequest("GET", app.URL, nil)
+		for _, cookie := range jar.Cookies(resp.Request.URL) {
+			req.AddCookie(cookie)
+		}
+		var want time.Time
+		wantErr := session.ErrReauthenticationRequired
+		if at := signedAuthTime.Load(); at != 0 {
+			want = time.Unix(at, 0)
+			if time.Since(want) < 15*time.Minute {
+				wantErr = nil
+			}
+		}
+		if state, err := sessions.Read(req); err != nil || !state.AuthenticatedAt.Equal(want) {
+			t.Fatalf("authentication time %v, want %v, err %v", state.AuthenticatedAt, want, err)
+		}
+		if _, err := sessions.RequireFresh(req, 15*time.Minute); !errors.Is(err, wantErr) {
+			t.Fatalf("require fresh: got %v, want %v", err, wantErr)
 		}
 	} else if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatal("incomplete login issued a session")

@@ -14,7 +14,8 @@ import (
 //
 // A redirect URI is either an HTTPS URL, or an HTTP URL whose host is exactly
 // 127.0.0.1, ::1 or localhost. A loopback URI matches a request on any port.
-// Every other URI must match a request's redirect_uri exactly.
+// Every other URI must match a request's redirect_uri exactly. The host must be
+// ASCII, so an internationalized name uses its xn-- form.
 type Client struct {
 	ID   string
 	Name string

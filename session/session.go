@@ -45,8 +45,10 @@ type Key [sha256.Size]byte
 
 // State is a snapshot. Idle activity never changes AuthenticatedAt or AbsoluteExpiry.
 type State struct {
-	Key             Key
-	Subject         string
+	Key     Key
+	Subject string
+	// AuthenticatedAt is the time of Issue or the time given to
+	// IssueWithAuthTime. It is zero when the authentication time is unknown.
 	AuthenticatedAt time.Time
 	LastActivity    time.Time
 	AbsoluteExpiry  time.Time
@@ -61,9 +63,14 @@ func (s State) Expired(now time.Time) bool {
 // Store operations on overlapping keys must be linearizable. Implementations
 // own physical cleanup of expired records. Backend errors must be distinct
 // from ErrInvalid so the caller can report an unavailable service.
+//
+// Persist State as given. AuthenticatedAt can be earlier or later than the
+// insertion, or zero. Never replace the zero time with a default such as the
+// current time, because RequireFresh would then accept the session.
 type Store interface {
 	// Replace atomically inserts next and removes previous, if present. An
 	// unknown previous key is allowed. A collision must leave previous intact.
+	// The time of the insertion is next.LastActivity, not next.AuthenticatedAt.
 	Replace(ctx context.Context, previous *Key, next State) error
 	// Use atomically validates both deadlines and returns ErrInvalid if the
 	// record is missing or expired. If touch, advance LastActivity to the
@@ -120,8 +127,8 @@ func parseID(value string) (Key, bool) {
 }
 
 // issue starts a session that replaces previous, if present, and returns
-// the encoded ID to send to the client.
-func (c core) issue(ctx context.Context, previous *Key, subject string) (string, State, error) {
+// the encoded ID to send to the client. A nil authTime means the current time.
+func (c core) issue(ctx context.Context, previous *Key, subject string, authTime *time.Time) (string, State, error) {
 	if subject == "" {
 		return "", State{}, errors.New("session: subject is required")
 	}
@@ -130,8 +137,12 @@ func (c core) issue(ctx context.Context, previous *Key, subject string) (string,
 		return "", State{}, err
 	}
 	now := c.now()
+	authenticatedAt := now
+	if authTime != nil {
+		authenticatedAt = authTime.Round(0)
+	}
 	next := State{
-		Key: Key(sha256.Sum256(raw[:])), Subject: subject, AuthenticatedAt: now,
+		Key: Key(sha256.Sum256(raw[:])), Subject: subject, AuthenticatedAt: authenticatedAt,
 		LastActivity: now, AbsoluteExpiry: now.Add(c.absolute), Idle: c.idle,
 	}
 	if previous != nil && *previous == next.Key {
@@ -156,6 +167,7 @@ func (c core) requireFresh(ctx context.Context, key *Key, maxAge time.Duration) 
 	if err != nil {
 		return State{}, err
 	}
+	// A zero AuthenticatedAt is older than any maxAge.
 	if maxAge <= 0 || now.Before(state.AuthenticatedAt) || !now.Before(state.AuthenticatedAt.Add(maxAge)) {
 		return State{}, ErrReauthenticationRequired
 	}
@@ -310,12 +322,31 @@ func (m *Manager) cookie(value string, expires time.Time) *http.Cookie {
 // Issue starts a new authentication lifetime and atomically replaces any
 // presented session. Call before writing a response. For reauthentication,
 // the application must first verify the intended subject under current policy.
+//
+// Issue records the current time as the authentication time. After a login at
+// another system, such as an OpenID Connect provider, use IssueWithAuthTime.
 func (m *Manager) Issue(w http.ResponseWriter, r *http.Request, subject string) error {
+	return m.issue(w, r, subject, nil)
+}
+
+// IssueWithAuthTime is Issue for a user who authenticated at authTime, which
+// can be long before this call: a provider with a live single sign-on session
+// completes a login without authenticating the user again. RequireFresh
+// measures from authTime, and does not accept a time ahead of the clock. The
+// idle and absolute lifetimes start now.
+//
+// Pass the zero time when the authentication time is unknown. The session is
+// valid, and RequireFresh always returns ErrReauthenticationRequired for it.
+func (m *Manager) IssueWithAuthTime(w http.ResponseWriter, r *http.Request, subject string, authTime time.Time) error {
+	return m.issue(w, r, subject, &authTime)
+}
+
+func (m *Manager) issue(w http.ResponseWriter, r *http.Request, subject string, authTime *time.Time) error {
 	previous, err := m.cookieKey(r)
 	if err != nil {
 		return err
 	}
-	raw, state, err := m.core.issue(r.Context(), previous, subject)
+	raw, state, err := m.core.issue(r.Context(), previous, subject, authTime)
 	if err != nil {
 		return err
 	}
@@ -343,7 +374,8 @@ func (m *Manager) Touch(r *http.Request) (State, error) {
 }
 
 // RequireFresh passively validates a session and requires authentication
-// within maxAge. At equality it requires reauthentication.
+// within maxAge. At equality it requires reauthentication. A session with a
+// zero AuthenticatedAt always requires it.
 func (m *Manager) RequireFresh(r *http.Request, maxAge time.Duration) (State, error) {
 	key, err := m.cookieKey(r)
 	if err != nil {

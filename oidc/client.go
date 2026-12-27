@@ -30,8 +30,11 @@ type ExternalID struct {
 // Only application policy can decide whether this issuer's assertions satisfy
 // a local requirement for the linked account.
 type Assurance struct {
-	ACR      string
-	AMR      []string
+	ACR string
+	AMR []string
+	// AuthTime can be long before this login: a provider with a live session
+	// completes a login without authenticating the user again. Pass it to
+	// IssueWithAuthTime of the session package.
 	AuthTime time.Time
 }
 
@@ -83,7 +86,8 @@ func (c Claims) GoString() string { return c.String() }
 func (c Claims) LogValue() slog.Value { return slog.StringValue(c.String()) }
 
 // MarshalJSON encodes the same text as String. A JSON log handler encodes a
-// struct that contains Claims without calling LogValue.
+// struct that contains Claims without calling LogValue. The claims are lost, so
+// an Identity stored as JSON cannot be decoded again.
 func (c Claims) MarshalJSON() ([]byte, error) { return json.Marshal(c.String()) }
 
 // Config is trusted application configuration for one confidential client.

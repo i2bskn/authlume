@@ -38,7 +38,10 @@ func TestMemoryStoreCapacityAndReplacement(t *testing.T) {
 	if err := store.Replace(ctx, &first.Key, next); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Replace(ctx, nil, memoryRecord(memoryCapacity+1, now.Add(time.Hour))); err != nil {
+	// The cleanup must not depend on the authentication time, which can be unknown.
+	last := memoryRecord(memoryCapacity+1, now.Add(time.Hour))
+	last.AuthenticatedAt = time.Time{}
+	if err := store.Replace(ctx, nil, last); err != nil {
 		t.Fatalf("expired records not reclaimed: %v", err)
 	}
 }

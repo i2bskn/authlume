@@ -45,8 +45,9 @@
 //     that of the connection and the response's scope member reports it. This
 //     differs from RFC 6749 section 6 but never widens access.
 //   - A client record that fails Client.Validate, such as a custom scheme
-//     redirect URI or more than 16 URIs, yields ErrRecord and a 503 from the
-//     token endpoint. Reject such clients with Validate at registration.
+//     redirect URI, a non-ASCII redirect host or more than 16 URIs, yields
+//     ErrRecord and a 503 from the token endpoint. Reject such clients with
+//     Validate at registration.
 //   - Metadata documents and dynamic registration drop redirect URIs that
 //     Client.Validate would refuse, such as custom schemes, ignore
 //     grant_types and response_types beyond their checks, and always treat

@@ -65,6 +65,8 @@ Binding the displayed request to the approved one is the application's duty. The
 
 Authorization requires PKCE with S256 and an exactly matching redirect URI. A loopback redirect URI is the one exception: it matches on any port.
 
+A redirect URI whose host contains non-ASCII characters is refused. Register an internationalized host name in its `xn--` form, and have the client send the same form. The consent screen then shows the name that the browser contacts instead of a look-alike of a familiar one. A stored client record with one such URI fails `Client.Validate` as a whole, so check existing records before upgrading. In a metadata document or a new registration only that URI is dropped.
+
 ### Rejected requests
 
 A `*mcpoauth.RejectError` has a verified client and redirect URI and may be reported to the client through its `RedirectURL`. Where anyone can register a client, forwarding automatically makes the endpoint an open redirector, so show an error page built from `RejectError.Request`, or let the user choose to continue. Any other error must never redirect: the client or its redirect URI is unverified.
@@ -204,7 +206,7 @@ Allow an operation only when both `Access.Scopes` and the user's current permiss
 - `redirect_uri` is always required in an authorization request, even with a single registered URI.
 - The port of a loopback redirect URI is ignored for `localhost` as well as for the IP literals. This follows deployed clients, although RFC 8252 discourages `localhost`.
 - A refresh request's `scope` is checked for known values only. It never narrows or widens the connection, and the response's `scope` reports what was issued.
-- A client record that fails `Client.Validate`, such as one with a custom scheme redirect URI or more than 16 URIs, makes the token endpoint answer 503.
+- A client record that fails `Client.Validate`, such as one with a custom scheme redirect URI, a non-ASCII redirect host or more than 16 URIs, makes the token endpoint answer 503.
 - For metadata documents and registrations, redirect URIs with a custom scheme (RFC 8252 section 7.1) are dropped rather than accepted, so a client that only uses one cannot connect.
 - A metadata document or registration whose `grant_types` lacks `refresh_token` still receives a refresh token.
 - A registration's requested `token_endpoint_auth_method` is replaced with `none`, and the response reports `none`.

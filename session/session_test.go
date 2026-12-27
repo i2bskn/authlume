@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -65,6 +66,9 @@ func TestConfigAndDefaults(t *testing.T) {
 	w := httptest.NewRecorder()
 	if err := m.Issue(w, request(), ""); err == nil || len(w.Header()) != 0 {
 		t.Fatal("issued session for empty subject")
+	}
+	if err := m.IssueWithAuthTime(w, request(), "", time.Now()); err == nil || len(w.Header()) != 0 {
+		t.Fatal("issued session with an authentication time for empty subject")
 	}
 	for _, op := range []func(*http.Request) (State, error){m.Read, m.Touch} {
 		if _, err := op(request()); !errors.Is(err, ErrInvalid) {
@@ -149,6 +153,45 @@ func TestDeadlinesAndFreshness(t *testing.T) {
 	}
 }
 
+// RequireFresh measures from the given time, and an unknown time is never
+// fresh. The lifetimes still start when the session is issued.
+func TestIssueWithAuthTime(t *testing.T) {
+	start := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name     string
+		authTime time.Time
+		maxAge   time.Duration
+		wantErr  error
+	}{
+		{"within the maximum age", start.Add(-10 * time.Minute), 10*time.Minute + time.Nanosecond, nil},
+		{"at the maximum age", start.Add(-10 * time.Minute), 10 * time.Minute, ErrReauthenticationRequired},
+		{"older than the absolute lifetime", start.Add(-30 * 24 * time.Hour), 15 * time.Minute, ErrReauthenticationRequired},
+		{"unknown", time.Time{}, math.MaxInt64, ErrReauthenticationRequired},
+		{"ahead of the clock", start.Add(time.Second), time.Hour, ErrReauthenticationRequired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := manager(t, NewMemoryStore(), Config{Now: func() time.Time { return start }})
+			previous := issue(t, m, request())
+			w := httptest.NewRecorder()
+			if err := m.IssueWithAuthTime(w, request(previous), "user", tc.authTime); err != nil {
+				t.Fatal(err)
+			}
+			r := request(w.Result().Cookies()[0])
+			s, err := m.Read(r)
+			if err != nil || s.Subject != "user" || !s.AuthenticatedAt.Equal(tc.authTime) || !s.LastActivity.Equal(start) ||
+				!s.AbsoluteExpiry.Equal(start.Add(DefaultAbsolute)) {
+				t.Fatalf("state %+v, err %v", s, err)
+			}
+			if _, err := m.RequireFresh(r, tc.maxAge); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("require fresh: got %v, want %v", err, tc.wantErr)
+			}
+			if _, err := m.Read(request(previous)); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("old session survived rotation: %v", err)
+			}
+		})
+	}
+}
+
 func TestRotationRevocationAndLogout(t *testing.T) {
 	m := manager(t, NewMemoryStore(), Config{})
 	first := issue(t, m, request())
@@ -205,6 +248,7 @@ func TestCookieValidation(t *testing.T) {
 			func() error { _, err := m.Touch(r); return err },
 			func() error { _, err := m.RequireFresh(r, time.Hour); return err },
 			func() error { return m.Issue(w, r, "user") },
+			func() error { return m.IssueWithAuthTime(w, r, "user", time.Now()) },
 			func() error { return m.Logout(w, r) },
 		} {
 			if err := op(); !errors.Is(err, ErrInvalid) || len(w.Header()) != 0 {
@@ -228,6 +272,7 @@ func TestStorageErrors(t *testing.T) {
 		func() error { _, err := m.Read(r); return err },
 		func() error { _, err := m.Touch(r); return err },
 		func() error { return m.Issue(w, r, "user") },
+		func() error { return m.IssueWithAuthTime(w, r, "user", time.Now()) },
 		func() error { return m.Logout(w, r) },
 	} {
 		if err := op(); !errors.Is(err, context.Canceled) || len(w.Header()) != 0 {
@@ -735,6 +780,17 @@ func TestClockHasNoMonotonicReading(t *testing.T) {
 		m := manager(t, NewMemoryStore(), Config{Now: now})
 		if got := m.core.now().String(); strings.Contains(got, " m=") {
 			t.Errorf("%s clock: got %s", name, got)
+		}
+		w := httptest.NewRecorder()
+		if err := m.IssueWithAuthTime(w, request(), "user", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		s, err := m.Read(request(w.Result().Cookies()[0]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := s.AuthenticatedAt.String(); strings.Contains(got, " m=") {
+			t.Errorf("%s clock: authentication time %s", name, got)
 		}
 	}
 }

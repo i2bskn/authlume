@@ -43,6 +43,8 @@ The salt is 16 random bytes and the key is 32 bytes, both in unpadded standard B
 
 `WithMigrationFrom` makes the verifier accept the formats of further algorithms. A success for such a record sets `Result.Rehash`, and the application replaces the record with the authenticator's `Hash` while `NeedsRehash` is still true for the stored one. The package never writes a record.
 
+PBKDF2 ignores NUL bytes at the end of a password of up to 64 bytes and treats a longer password like its raw SHA-256 digest, because HMAC does so with its key. A PBKDF2 record therefore also verifies for inputs other than the password, and encoding one of them with Argon2id would lock the user out. For this reason `Rehash` stays false for an input that ends in a NUL byte, or that has at most 32 bytes and is not valid UTF-8.
+
 While migration algorithms are set, every attempt performs one derivation per accepted algorithm: the real one for the record's algorithm and a dummy one for each of the others. The response time therefore does not show whether an identifier exists or which accepted algorithm its record uses. The price is that every attempt costs the sum of the algorithms.
 
 ### Policy
@@ -101,7 +103,9 @@ The prefixes are compared with case. Every name must be a valid cookie name and 
 
 ### Fresh authentication
 
-`RequireFresh` checks the authentication age against a maximum that the application chooses per action. A stale session needs a complete new authentication of the same subject under the current policy, followed by `Issue`. The package has no separate reauthentication protocol: a multi-step authentication is bound to the user and action by the application.
+`RequireFresh` checks the authentication age against a maximum that the application chooses per action. A stale session needs a complete new authentication of the same subject under the current policy, followed by a new session. The package has no separate reauthentication protocol: a multi-step authentication is bound to the user and action by the application.
+
+The age counts from the time of `Issue`, or from the time given to `IssueWithAuthTime`. The second is for a login at another system: a provider with a live single sign-on session confirms the user without a new authentication, so the time of the call says nothing about when the user authenticated. An unknown time is stored as zero and is never fresh. The lifetimes count from the call in both cases.
 
 ### The store contract
 

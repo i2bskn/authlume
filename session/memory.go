@@ -37,7 +37,7 @@ func (s *MemoryStore) Replace(ctx context.Context, previous *Key, next State) er
 	}
 	if !replacing && len(s.records) >= memoryCapacity {
 		for key, record := range s.records {
-			if record.Expired(next.AuthenticatedAt) {
+			if record.Expired(next.LastActivity) {
 				delete(s.records, key)
 			}
 		}

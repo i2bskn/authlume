@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/go-webauthn/webauthn/protocol"
+	"github.com/go-webauthn/webauthn/protocol/webauthncbor"
 	"github.com/i2bskn/authlume/internal/webauthntest"
 )
 
@@ -1476,5 +1479,67 @@ func TestCeremonyKeyNamespace(t *testing.T) {
 	}
 	if appOnly.key(handle) == appHost.key(handle) {
 		t.Fatal("RP ID namespace collides with the origin namespace")
+	}
+}
+
+// Checking a signature with a very large RSA key takes seconds, so such a key
+// must not be stored.
+func TestRSAKeySizeLimit(t *testing.T) {
+	for size, ok := range map[int]bool{256: true, 1024: true, 1025: false} {
+		v, store, _, _ := setup(t)
+		challenge, handle := beginPasskeyRegistration(t, v, "user")
+		modulus := bytes.Repeat([]byte{0xff}, size)
+		id := []byte(rand.Text())
+		var response map[string]any
+		flags := byte(protocol.FlagUserPresent | protocol.FlagUserVerified)
+		base := webauthntest.Key{ID: id, Private: webauthntest.New(t).Private}.Registration(t, challenge, v.origins[0], v.rpID, flags)
+		if err := json.Unmarshal(base, &response); err != nil {
+			t.Fatal(err)
+		}
+		fields := response["response"].(map[string]any)
+		raw, err := base64.RawURLEncoding.DecodeString(fields["attestationObject"].(string))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var object map[string]any
+		if err := webauthncbor.Unmarshal(raw, &object); err != nil {
+			t.Fatal(err)
+		}
+		key, err := webauthncbor.Marshal(map[int]any{1: 3, 3: -257, -1: modulus, -2: []byte{1, 0, 1}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// RP ID hash, flags, counter, AAGUID, ID length, ID, then the key.
+		data := object["authData"].([]byte)[:37+16]
+		data = binary.BigEndian.AppendUint16(bytes.Clone(data), uint16(len(id)))
+		object["authData"] = append(append(data, id...), key...)
+		if raw, err = webauthncbor.Marshal(object); err != nil {
+			t.Fatal(err)
+		}
+		fields["attestationObject"] = base64.RawURLEncoding.EncodeToString(raw)
+		body, err := json.Marshal(response)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = v.FinishPasskeyRegistration(t.Context(), handle, body)
+		if (err == nil) != ok || (err != nil && !errors.Is(err, ErrInvalid)) || (len(store.keys) == 1) != ok {
+			t.Errorf("%d-byte modulus: err %v, stored %d", size, err, len(store.keys))
+		}
+	}
+}
+
+// A key stored before the limit existed is refused before its signature is
+// checked, and the subject's other keys stay usable.
+func TestStoredRSAKeySizeLimit(t *testing.T) {
+	var a account
+	for _, size := range []int{1024, 1025} {
+		key, err := webauthncbor.Marshal(map[int]any{1: 3, 3: -257, -1: bytes.Repeat([]byte{0xff}, size), -2: []byte{1, 0, 1}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.keys = append(a.keys, Credential{ID: []byte{byte(len(a.keys))}, PublicKey: key})
+	}
+	if !a.acceptableCredential([]byte{0}) || a.acceptableCredential([]byte{1}) || a.acceptableCredential([]byte{2}) {
+		t.Fatal("wrong stored key accepted or refused")
 	}
 }

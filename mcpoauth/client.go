@@ -101,6 +101,14 @@ func validRedirectURI(raw string) bool {
 	if err != nil || len(raw) > maxRedirectURI || u.User != nil || strings.Contains(raw, "#") {
 		return false
 	}
+	// url.Parse decodes percent-encoded host bytes, so check the parsed host.
+	// An internationalized host must be registered in its xn-- form, which is
+	// what a consent screen then shows.
+	for i := range len(u.Host) {
+		if u.Host[i] >= 0x80 {
+			return false
+		}
+	}
 	switch u.Scheme {
 	case "https":
 		if u.Hostname() == "" {

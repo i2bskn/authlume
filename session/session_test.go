@@ -712,3 +712,29 @@ func TestPartitioned(t *testing.T) {
 		t.Fatal("accepted Partitioned without Secure")
 	}
 }
+
+// A host under the same registrable domain can set a cookie whose name is this
+// one after a Unicode space: browsers strip only spaces and tabs from a name,
+// so the prefix rules do not apply to it. It must not affect the session.
+func TestLookalikeCookieIsIgnored(t *testing.T) {
+	m := manager(t, NewMemoryStore(), Config{})
+	c := issue(t, m, request())
+	for _, space := range []string{"\u0085", "\u00a0", "\u2000", "\u3000"} {
+		r := request()
+		r.Header.Set("Cookie", space+c.Name+"=x; "+c.Name+"="+c.Value+"; "+c.Name+space+"=x")
+		if _, err := m.Read(r); err != nil {
+			t.Errorf("read next to %q: %v", space+c.Name, err)
+		}
+	}
+}
+
+// A monotonic reading stops while the host sleeps, and comparing two times that
+// both have one ignores the wall clock.
+func TestClockHasNoMonotonicReading(t *testing.T) {
+	for name, now := range map[string]func() time.Time{"default": nil, "time.Now": time.Now} {
+		m := manager(t, NewMemoryStore(), Config{Now: now})
+		if got := m.core.now().String(); strings.Contains(got, " m=") {
+			t.Errorf("%s clock: got %s", name, got)
+		}
+	}
+}

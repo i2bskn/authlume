@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-webauthn/webauthn/protocol"
+	"github.com/go-webauthn/webauthn/protocol/webauthncose"
 	wa "github.com/go-webauthn/webauthn/webauthn"
 )
 
@@ -223,6 +224,31 @@ func (a account) WebAuthnID() []byte                { return []byte(a.subject) }
 func (a account) WebAuthnName() string              { return a.name }
 func (a account) WebAuthnDisplayName() string       { return a.name }
 func (a account) WebAuthnCredentials() []Credential { return a.keys }
+
+// maxRSAModulus is 8192 bits, the limit that crypto/tls applies to RSA keys.
+// The cost of checking a signature grows with the square of the modulus, and
+// neither go-webauthn nor crypto/rsa has an upper limit.
+const maxRSAModulus = 1024
+
+func acceptableKey(raw []byte) bool {
+	key, err := webauthncose.ParsePublicKey(raw)
+	if err != nil {
+		return false
+	}
+	rsaKey, ok := key.(webauthncose.RSAPublicKeyData)
+	return !ok || len(rsaKey.Modulus) <= maxRSAModulus
+}
+
+// acceptableCredential applies acceptableKey to the stored key that an
+// assertion names, for records written before the limit existed.
+func (a account) acceptableCredential(id []byte) bool {
+	for _, key := range a.keys {
+		if bytes.Equal(key.ID, id) {
+			return acceptableKey(key.PublicKey)
+		}
+	}
+	return false
+}
 
 func validSubject(subject string) bool { return len(subject) > 0 && len(subject) <= 64 }
 
@@ -433,6 +459,13 @@ func (v *Verifier) finishRegistration(ctx context.Context, handle string, respon
 	if !flags.HasBackupEligible() && flags.HasBackupState() {
 		return "", ErrInvalid
 	}
+	if !acceptableKey(parsed.Response.AttestationObject.AuthData.AttData.CredentialPublicKey) {
+		return "", ErrInvalid
+	}
+	// The options ask for no attestation and nothing here trusts one, so do not
+	// spend time on the certificates that a client may send anyway.
+	parsed.Response.AttestationObject.Format = string(protocol.AttestationFormatNone)
+	parsed.Response.AttestationObject.AttStatement = nil
 	key, err := v.rp.CreateCredential(account{subject: rec.Subject}, rec.Session, parsed)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrInvalid, err)
@@ -487,6 +520,9 @@ func (v *Verifier) FinishVerification(ctx context.Context, handle string, respon
 	a, err := v.load(ctx, rec.Subject, "", false)
 	if err != nil {
 		return "", err
+	}
+	if !a.acceptableCredential(parsed.RawID) {
+		return "", ErrInvalid
 	}
 	key, err := v.rp.ValidateLogin(a, rec.Session, parsed)
 	if err != nil {
@@ -555,6 +591,9 @@ func (v *Verifier) FinishPasskeyLogin(ctx context.Context, handle string, respon
 		return "", err
 	}
 	if a.versions[string(parsed.RawID)] == "" {
+		return "", ErrInvalid
+	}
+	if !a.acceptableCredential(parsed.RawID) {
 		return "", ErrInvalid
 	}
 	_, key, err := v.rp.ValidatePasskeyLogin(func(_, _ []byte) (wa.User, error) { return a, nil }, rec.Session, parsed)

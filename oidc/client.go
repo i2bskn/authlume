@@ -82,6 +82,10 @@ func (c Claims) GoString() string { return c.String() }
 // LogValue returns the same text as String.
 func (c Claims) LogValue() slog.Value { return slog.StringValue(c.String()) }
 
+// MarshalJSON encodes the same text as String. A JSON log handler encodes a
+// struct that contains Claims without calling LogValue.
+func (c Claims) MarshalJSON() ([]byte, error) { return json.Marshal(c.String()) }
+
 // Config is trusted application configuration for one confidential client.
 // RedirectURL must be a dedicated HTTPS callback with no query string, unless
 // AllowHTTP permits http. Use a distinct callback URI per issuer. The issuer
@@ -341,7 +345,7 @@ func (c *Client) browserValue(r *http.Request) (string, bool) {
 	for _, line := range r.Header.Values("Cookie") {
 		for part := range strings.SplitSeq(line, ";") {
 			name, v, _ := strings.Cut(strings.Trim(part, " \t"), "=")
-			if strings.TrimSpace(name) != c.cookieName {
+			if strings.Trim(name, " \t") != c.cookieName {
 				continue
 			}
 			if value != "" || name != c.cookieName || !validValue(v) {

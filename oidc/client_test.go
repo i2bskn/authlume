@@ -1224,3 +1224,26 @@ func TestAllowHTTPIssuer(t *testing.T) {
 		t.Fatalf("unexpected login cookie %+v", lc)
 	}
 }
+
+func TestLookalikeCookieIsIgnored(t *testing.T) {
+	c := &Client{cookieName: "__Host-test"}
+	want := randomValue()
+	for _, space := range []string{"\u0085", "\u00a0", "\u2000", "\u3000"} {
+		r := httptest.NewRequest("GET", "/callback", nil)
+		r.Header.Set("Cookie", space+c.cookieName+"=x; "+c.cookieName+"="+want)
+		if got, ok := c.browserValue(r); !ok || got != want {
+			t.Errorf("login cookie next to %q: accepted=%v", space+c.cookieName, ok)
+		}
+	}
+}
+
+func TestClaimsAreNotLoggedAsJSON(t *testing.T) {
+	const address = "user@example.com"
+	identity := Identity{Claims: Claims{"email": json.RawMessage(`"` + address + `"`)}}
+	var out bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&out, nil))
+	logger.Info("login", "identity", identity, "pointer", &identity, "claims", identity.Claims)
+	if strings.Contains(out.String(), address) || strings.Count(out.String(), "oidc.Claims(1 claims)") != 3 {
+		t.Errorf("slog JSON: got %s", out.String())
+	}
+}

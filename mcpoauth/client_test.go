@@ -138,3 +138,17 @@ func TestMatchRedirect(t *testing.T) {
 		})
 	}
 }
+
+func TestRedirectHostMustBeASCII(t *testing.T) {
+	for uri, want := range map[string]bool{
+		"https://xn--laude-0ye.ai/cb":                  true,
+		"https://client.example/caf\u00e9":             true,
+		"https://\u0441laude.ai/cb":                    false,
+		"https://%D1%81laude.ai/cb":                    false,
+		"https://claude.ai\u2215oauth.evil.example/cb": false,
+	} {
+		if got := validRedirectURI(uri); got != want {
+			t.Errorf("%q: accepted=%v, want %v", uri, got, want)
+		}
+	}
+}

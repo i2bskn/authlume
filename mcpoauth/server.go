@@ -293,9 +293,12 @@ func New(cfg Config, clients ClientLookup, store Store) (*Server, error) {
 			return nil, errScopes
 		}
 	}
-	if cfg.Now == nil {
-		cfg.Now = time.Now
+	clock := cfg.Now
+	if clock == nil {
+		clock = time.Now
 	}
+	// Round(0) drops the monotonic reading, which stops while the host sleeps.
+	cfg.Now = func() time.Time { return clock().Round(0) }
 	s := &Server{
 		clients: clients, store: store,
 		issuer: cfg.Issuer, resource: cfg.Resource,

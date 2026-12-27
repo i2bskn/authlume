@@ -100,7 +100,9 @@ func newCore(store Store, idle, absolute time.Duration, now func() time.Time) (c
 	if now == nil {
 		now = time.Now
 	}
-	return core{store: store, idle: idle, absolute: absolute, now: now}, nil
+	// Round(0) drops the monotonic reading, which stops while the host sleeps.
+	clock := func() time.Time { return now().Round(0) }
+	return core{store: store, idle: idle, absolute: absolute, now: clock}, nil
 }
 
 // parseID accepts only the canonical encoding of a 32-byte session ID and
@@ -277,7 +279,7 @@ func (m *Manager) cookieKey(r *http.Request) (*Key, error) {
 	for _, line := range r.Header.Values("Cookie") {
 		for part := range strings.SplitSeq(line, ";") {
 			name, value, found := strings.Cut(strings.Trim(part, " \t"), "=")
-			if strings.TrimSpace(name) != m.cfg.CookieName {
+			if strings.Trim(name, " \t") != m.cfg.CookieName {
 				continue
 			}
 			if key != nil || name != m.cfg.CookieName || !found {

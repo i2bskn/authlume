@@ -3,8 +3,10 @@ package password
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -445,4 +447,41 @@ func TestMigrationOptionSemantics(t *testing.T) {
 			}
 		}
 	})
+}
+
+// HMAC treats these inputs like the password itself, so the PBKDF2 record
+// verifies. Encoding them again would replace the user's password.
+func TestNoRehashForEquivalentKeys(t *testing.T) {
+	long := strings.Repeat("long passphrase ", 6)
+	digest := sha256.Sum256([]byte(long))
+	for _, tc := range []struct {
+		name, password, presented string
+		rehash                    bool
+	}{
+		{"password", "secret", "secret", true},
+		{"padded password", "secret", "secret\x00", false},
+		{"digest of a long password", long, string(digest[:]), false},
+		{"long binary password", strings.Repeat("\xff", 33), strings.Repeat("\xff", 33), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old, err := New(func(context.Context, string) (Credential, error) { return Credential{}, ErrNotFound }, nil, WithAlgorithm(PBKDF2SHA256))
+			if err != nil {
+				t.Fatal(err)
+			}
+			record, err := old.Hash(tc.password)
+			if err != nil {
+				t.Fatal(err)
+			}
+			auth, err := New(func(context.Context, string) (Credential, error) {
+				return Credential{Subject: "user", Hash: record}, nil
+			}, nil, WithMigrationFrom(PBKDF2SHA256))
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := auth.Authenticate(t.Context(), "user", tc.presented)
+			if err != nil || result.Rehash != tc.rehash {
+				t.Fatalf("result %+v, err %v, want rehash=%v", result, err, tc.rehash)
+			}
+		})
+	}
 }

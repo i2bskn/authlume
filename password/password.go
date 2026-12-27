@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
 )
@@ -405,7 +406,16 @@ func (a *Authenticator) Authenticate(ctx context.Context, identifier, secret str
 	if decision != PasswordOnly && decision != RequireMFA {
 		return Result{}, errors.New("password: invalid policy decision")
 	}
-	return Result{Subject: cred.Subject, Decision: decision, Rehash: alg != a.algorithm}, nil
+	return Result{Subject: cred.Subject, Decision: decision, Rehash: alg != a.algorithm && rehashable(secret)}, nil
+}
+
+// rehashable reports whether secret can replace a PBKDF2 record. HMAC pads a
+// short key with NUL and replaces a key longer than 64 bytes with its SHA-256
+// digest, so a PBKDF2 record also verifies for those variants of the password.
+// Encoding a variant with another algorithm would lock the user out. A digest
+// without its trailing NUL bytes has at most 32 bytes and is not valid UTF-8.
+func rehashable(secret string) bool {
+	return !strings.HasSuffix(secret, "\x00") && (len(secret) > sha256.Size || utf8.ValidString(secret))
 }
 
 // parseRecord accepts only the exact format of alg. Parameters are never read

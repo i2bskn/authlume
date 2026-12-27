@@ -837,3 +837,14 @@ func TestAllowHTTPFlow(t *testing.T) {
 		t.Fatal("the refresh did not replace the access token")
 	}
 }
+
+// A monotonic reading stops while the host sleeps, and comparing two times that
+// both have one ignores the wall clock.
+func TestClockHasNoMonotonicReading(t *testing.T) {
+	for name, now := range map[string]func() time.Time{"default": nil, "time.Now": time.Now} {
+		f := newFixture(t, func(c *Config) { c.Now = now })
+		if got := f.now().String(); strings.Contains(got, " m=") {
+			t.Errorf("%s clock: got %s", name, got)
+		}
+	}
+}
